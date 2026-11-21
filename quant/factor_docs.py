@@ -78,6 +78,19 @@ raw units (dollars, ratios, percentages) are not comparable to each other.
    of its inputs is excluded rather than ranked on whatever survived —
    otherwise a stock with one lucky factor outranks a stock with three good
    ones.
+
+SPIN-OFFS
+
+   After a spin-off the filings still describe the company before it, while
+   the price describes what remains. Corteva, a seventh of its former size
+   once Vylor left, showed a 14% earnings yield on the old company's
+   earnings. So a value or growth factor is missing until its history is
+   entirely post-spin: the years it compares plus about six months for the
+   first statement to be filed. Book-to-market returns after 6 months,
+   yields after 18, 1-year growth after 30, and 3-year growth after 42
+   (equity) or 54 months (revenue, EPS).
+   Quality ratios (ROE, margins) come from one set of statements and are
+   kept. Distributions under ~9% of the company's value are ignored.
 """
 
 

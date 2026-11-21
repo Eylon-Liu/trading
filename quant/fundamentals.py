@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -723,6 +724,77 @@ def recent_splitters(splits: pd.DataFrame | None, as_of) -> set[str]:
 SPLIT_WINDOW_DAYS = 400
 
 
+def is_share_split(ratio: float) -> bool:
+    """
+    A real split, as opposed to a spin-off the price provider recorded as one.
+
+    Yahoo prices a spin-off as a split: it divides every earlier close by the
+    old price over the price left after the distribution, and lists that
+    factor as a split. Corteva's separation of its seed business on 2026-10-01
+    arrived as 6665:1000, GE Vernova's as 1253:1000. No share count changed;
+    holders kept their shares and received the new company's. A split is
+    declared in small whole numbers (4:1, 3:2, 1:8, a 21:20 stock dividend),
+    so in lowest terms one side of it is at most 20. A spin-off factor's is not.
+    """
+    if not np.isfinite(ratio) or ratio <= 0:
+        return False
+    f = Fraction(float(ratio)).limit_denominator(10_000)
+    return min(f.numerator, f.denominator) <= 20
+
+
+def spinoffs(splits: pd.DataFrame | None) -> pd.DataFrame:
+    """The rows of a split table that are spin-offs, with parsed dates."""
+    if splits is None or splits.empty:
+        return pd.DataFrame(columns=['ticker', 'date', 'ratio'])
+    keep = splits['ratio'].apply(lambda r: np.isfinite(r) and r > 0
+                                 and not is_share_split(r))
+    out = splits.loc[keep, ['ticker', 'date', 'ratio']].copy()
+    out['date'] = pd.to_datetime(out['date'])
+    return out
+
+
+def undo_past_spinoffs(facts: pd.DataFrame, splits: pd.DataFrame | None,
+                       as_of) -> pd.DataFrame:
+    """
+    Take a spin-off's factor back out of share counts once it has happened.
+
+    adjust_shares_for_splits scales every count filed before an event by its
+    ratio. Before a spin-off that is right, because the provider's earlier
+    closes are divided by the same factor. From the distribution on, the close
+    is the real post-spin price again and the share count never changed, so
+    the factor must come out. Left in, Corteva's 667M shares counted as 4.45B
+    until its first post-spin filing: the market cap of the company before
+    the seed business left.
+
+    Only events up to `as_of` are undone, so a historical date is priced
+    exactly as it was then.
+    """
+    sp = spinoffs(splits)
+    if facts.empty or sp.empty:
+        return facts
+    sp = sp[sp['date'] <= pd.Timestamp(as_of)]
+    is_share = facts['concept'].isin(SHARE_CONCEPTS)
+    is_per_share = facts['concept'].isin(PER_SHARE_CONCEPTS)
+    if sp.empty or not (is_share.any() or is_per_share.any()):
+        return facts
+
+    rows = facts.loc[is_share | is_per_share, ['ticker', 'filed']].copy()
+    rows['filed'] = pd.to_datetime(rows['filed'])
+    rows['_idx'] = rows.index
+    merged = rows.merge(sp, on='ticker', how='inner')
+    merged = merged[merged['filed'] < merged['date']]
+    if merged.empty:
+        return facts
+
+    factor = merged.groupby('_idx')['ratio'].prod()
+    facts = facts.copy()
+    up = factor.index.intersection(facts.index[is_share])
+    down = factor.index.intersection(facts.index[is_per_share])
+    facts.loc[up, 'val'] /= factor[up]
+    facts.loc[down, 'val'] *= factor[down]
+    return facts
+
+
 def _valid_until(facts: pd.DataFrame, memo: dict, ticker: str,
                  as_of: pd.Timestamp, splits: pd.DataFrame | None) -> pd.Timestamp:
     """
@@ -780,6 +852,9 @@ def build_fundamentals(tickers: list[str], as_of: date | str,
             splits = pd.DataFrame()
     if not _splits_applied:
         facts_all = adjust_shares_for_splits(facts_all, splits)
+    # Depends on as_of, so it runs on every build, including a backtest's,
+    # whose facts were split-adjusted once for the whole window.
+    facts_all = undo_past_spinoffs(facts_all, splits, as_of)
 
     # Proxy statements (DEF 14A, PRE 14A, etc.) sometimes report financial
     # figures in thousands while 10-K/10-Q use full-scale dollars. Because

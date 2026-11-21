@@ -504,6 +504,84 @@ def test_report_ids_are_unique_per_build_not_per_file():
         'delete_report must check whether the path is still referenced'
 
 
+# ─────────────────────────────────────────────
+# SPIN-OFFS RECORDED AS SPLITS
+# ─────────────────────────────────────────────
+
+@pytest.mark.parametrize('ratio,split', [
+    (2.0, True), (1.5, True), (1 / 3, True), (0.125, True), (0.02, True),
+    (1.05, True),                              # 21:20 stock dividend
+    (6.665, False),                            # Corteva / Vylor, 6665:1000
+    (1.253, False), (1.04, False),             # GE Vernova, Wabtec
+    (1.0053282396702523, False), (0.9535, False),
+])
+def test_spinoff_factors_are_told_apart_from_splits(ratio, split):
+    """6.665 sits within 0.03% of 20/3, so closeness to a fraction is not enough."""
+    assert F.is_share_split(ratio) is split
+
+
+_SPINOFF = pd.DataFrame([{
+    'ticker': 'TEST', 'date': pd.Timestamp('2018-06-01'), 'ratio': 6.665,
+}])
+
+
+def _spun(as_of):
+    facts = F.adjust_shares_for_splits(_split_facts(), _SPINOFF)
+    facts = F.undo_past_spinoffs(facts, _SPINOFF, as_of)
+    return facts.set_index('concept')['val']
+
+
+def test_before_a_spinoff_counts_match_the_restated_prices():
+    """Earlier closes are divided by the factor, so counts carry it."""
+    v = _spun(date(2018, 3, 1))
+    assert v['shares_diluted'] == pytest.approx(183.9e6 * 6.665)
+    assert v['eps_diluted'] == pytest.approx(2.00 / 6.665)
+
+
+def test_after_a_spinoff_counts_are_as_filed():
+    """
+    From the distribution the close is the real price and no share changed:
+    Corteva's 667M shares had counted as 4.45B until its next filing.
+    """
+    v = _spun(date(2018, 7, 1))
+    assert v['shares_diluted'] == pytest.approx(183.9e6)
+    assert v['eps_diluted'] == pytest.approx(2.00)
+
+
+def _yields(as_of, ratio=6.665, when='2026-10-01'):
+    out = pd.DataFrame({'EARNINGS_YIELD': [0.14, 0.05], 'ROE': [0.03, 0.2],
+                        'EPS_CAGR_3Y': [0.8, 0.1]}, index=['CTVA', 'PEER'])
+    spun = pd.DataFrame([{'ticker': 'CTVA', 'date': when, 'ratio': ratio}])
+    FA._exclude_across_spinoffs(out, spun, as_of)
+    return out
+
+
+def test_value_factors_are_excluded_across_a_spinoff():
+    """Pre-spin earnings over a post-spin market cap is not a yield."""
+    out = _yields(date(2026, 11, 20))
+    assert np.isnan(out.loc['CTVA', 'EARNINGS_YIELD'])
+    assert np.isnan(out.loc['CTVA', 'EPS_CAGR_3Y'])
+    assert out.loc['CTVA', 'ROE'] == pytest.approx(0.03), 'one set of statements'
+    assert out.loc['PEER'].notna().all()
+
+
+def test_each_factor_returns_once_its_history_is_post_spin():
+    out = _yields(date(2028, 6, 1))                 # 20 months on
+    assert out.loc['CTVA', 'EARNINGS_YIELD'] == pytest.approx(0.14)
+    assert np.isnan(out.loc['CTVA', 'EPS_CAGR_3Y']), 'still spans the spin'
+
+
+def test_spinoff_exclusion_has_no_look_ahead():
+    """A spin-off that had not happened yet changes nothing."""
+    out = _yields(date(2026, 9, 1))
+    assert out.loc['CTVA', 'EARNINGS_YIELD'] == pytest.approx(0.14)
+
+
+def test_an_immaterial_distribution_is_ignored():
+    out = _yields(date(2026, 11, 20), ratio=1.011)
+    assert out.loc['CTVA', 'EARNINGS_YIELD'] == pytest.approx(0.14)
+
+
 def test_a_future_split_does_not_relax_a_historical_crosscheck():
     """At a past date, a split that had not happened yet is not knowable."""
     from datetime import date as _d

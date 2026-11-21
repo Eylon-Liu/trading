@@ -50,6 +50,24 @@ def test_company_key_does_not_collapse_distinct_firms():
     assert _normalize_company('Apple Inc') != _normalize_company('Applied Materials Inc')
 
 
+def test_holdings_never_map_to_an_otc_ticker(monkeypatch):
+    """
+    "Target Corp" and "Target Group Inc." share the key "target", and an OTC
+    penny stock (CBDY) sat in every stored S&P 500 snapshot as Target. Index
+    ETFs hold listed shares only, whatever order the SEC file lists names in.
+    """
+    from data import members as M
+    payload = {'fields': ['cik', 'name', 'ticker', 'exchange'], 'data': [
+        [1586554, 'Target Group Inc.', 'CBDY', 'OTC'],
+        [99, 'Nameless Co', 'NONE', None],
+        [27419, 'TARGET CORP', 'TGT', 'NYSE'],
+    ]}
+    monkeypatch.setattr(M.http, 'fetch_json', lambda *a, **k: payload)
+    name_map = M._cusip_to_ticker_map()
+    assert name_map[_normalize_company('Target Corp')] == 'TGT'
+    assert 'NONE' not in name_map.values()
+
+
 # ─────────────────────────────────────────────
 # UNIVERSE
 # ─────────────────────────────────────────────

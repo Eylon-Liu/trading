@@ -239,15 +239,26 @@ def members_from_wiki(index_symbol: str, as_of: date) -> list[str]:
 # ─────────────────────────────────────────────
 
 def _cusip_to_ticker_map() -> dict[str, str]:
-    """Name-key -> ticker, built from the SEC's own ticker file."""
-    payload = http.fetch_json('https://www.sec.gov/files/company_tickers.json',
+    """
+    Name-key -> ticker for exchange-listed companies, from the SEC ticker file.
+
+    Normalising drops words like "Corp" and "Group", so unrelated filers can
+    share a key: "Target Corp" (TGT, NYSE) and "Target Group Inc." (CBDY, an
+    OTC penny stock) both become "target", and CBDY entered the S&P 500 at
+    a 0.09% weight. Index ETFs hold only listed shares, so OTC and
+    exchange-less tickers are never candidates.
+    """
+    payload = http.fetch_json('https://www.sec.gov/files/company_tickers_exchange.json',
                               category='members', ttl=60 * 60 * 24 * 7)
     if not payload:
         return {}
+    cols = {f: i for i, f in enumerate(payload.get('fields', []))}
     out = {}
-    for row in payload.values():
-        key = _normalize_company(row.get('title', ''))
-        tk = normalize_ticker(row.get('ticker'))
+    for row in payload.get('data', []):
+        if row[cols['exchange']] in (None, 'OTC'):
+            continue
+        key = _normalize_company(row[cols['name']] or '')
+        tk = normalize_ticker(row[cols['ticker']])
         if key and tk:
             out.setdefault(key, tk)
     return out

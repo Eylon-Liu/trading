@@ -47,7 +47,9 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 # 14: share crosscheck no longer relaxed by splits after as_of; INSIDER_NET_BUY
 # conviction weighting now separates sell-only names.
 # 17: equity smaller than half a year's earnings no longer yields ROE/ROIC/D/E.
-CODE_VERSION = 17
+# 18: spin-offs the provider records as splits no longer inflate share counts
+# after the event, and value/growth factors are excluded across them.
+CODE_VERSION = 18
 
 # Entries are self-invalidating via the data version, so this only bounds
 # unbounded growth from many one-off as-of dates.

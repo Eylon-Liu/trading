@@ -384,6 +384,97 @@ def check_market_cap_agreement(factors: pd.DataFrame | None = None,
         [(t, f"{r.ratio:.2f}x") for t, r in bad.head(6).iterrows()])]
 
 
+# How far a member's market cap may sit from the size its fund weight implies.
+# On the stored SPY and QQQ snapshots every genuine member fell within
+# 0.09x-5.5x of its fund's median: float adjustment, share classes and a
+# quarter's drift since the filing. The OTC shell matched as Target sat at
+# 0.00001x. Between the two bands is a real company whose size has moved
+# under its weight: a spin-off since the filing, or a wrong share count.
+WEIGHT_WARN_RATIO = 10.0
+WEIGHT_ERROR_RATIO = 100.0
+
+
+def _usd(x: float) -> str:
+    return f'${x / 1e9:.3g}B' if x >= 1e9 else f'${x / 1e6:.3g}M'
+
+
+def check_index_weights(factors: pd.DataFrame | None = None,
+                        min_names: int = 20) -> list[Finding]:
+    """
+    Each index member's market cap against the size its fund weight implies.
+
+    N-PORT lists holdings by name, never by ticker, so every member is a name
+    match, and a wrong match is a perfectly well-formed row. "Target Corp" and
+    "Target Group Inc." reduce to the same name, and an OTC shell worth $0.6M
+    sat in every stored S&P 500 snapshot as Target. The factor-bound checks
+    saw its absurd ratios but not why: the company was the wrong one.
+
+    In a cap-weighted fund a holding's weight is proportional to its market
+    cap, so market cap per point of weight is close to one number across the
+    whole fund. The two sides come from unrelated sources, the fund's filing
+    and our shares times price, which makes a disagreement of orders of
+    magnitude a mismatch rather than an unusual company. Every fund with
+    N-PORT weights here (SPY, QQQ, IWM) is cap-weighted; DIA is price-weighted
+    and has no stored weights.
+    """
+    if factors is None or factors.empty or 'MARKET_CAP' not in factors:
+        return []
+    mem = db.read_sql("""
+        SELECT m.index_symbol, m.ticker, m.weight, m.as_of FROM index_members m
+        JOIN (SELECT index_symbol, MAX(as_of) AS as_of FROM index_members
+              WHERE source = 'nport' GROUP BY index_symbol) l
+          ON l.index_symbol = m.index_symbol AND l.as_of = m.as_of
+        WHERE m.source = 'nport' AND m.weight > 0
+    """)
+    if mem.empty:
+        return []
+
+    from data.members import current_symbol
+    from quant.fundamentals import spinoffs
+    spun = spinoffs(db.read_sql('SELECT ticker, date, ratio FROM splits'))
+    cap = pd.to_numeric(factors['MARKET_CAP'], errors='coerce')
+    out: list[Finding] = []
+    for index_symbol, g in mem.groupby('index_symbol'):
+        # A weight from before a spin-off describes the company before it:
+        # Corteva's matched its size with the seed business still inside.
+        # Put the distributed value back before comparing. N-PORT is due 60
+        # days after the date its holdings describe.
+        held = pd.Timestamp(g['as_of'].iloc[0]) - pd.Timedelta(days=60)
+        since = spun[spun['date'] > held].groupby('ticker')['ratio'].prod()
+        sym = g['ticker'].map(current_symbol)
+        g = g.assign(cap=sym.map(cap) * sym.map(since).fillna(1.0))
+        g = g[g['cap'] > 0]
+        if len(g) < min_names:              # too few to know the fund's scale
+            continue
+        per_point = g['cap'] / g['weight']
+        implied = g['weight'] * per_point.median()
+        off = np.maximum(g['cap'] / implied, implied / g['cap'])
+        g = g.assign(implied=implied, off=off).sort_values('off', ascending=False)
+
+        def examples(rows):
+            return [(r.ticker, f'{_usd(r.cap)} vs {_usd(r.implied)} implied')
+                    for r in rows.head(6).itertuples()]
+
+        wrong = g[g['off'] >= WEIGHT_ERROR_RATIO]
+        if not wrong.empty:
+            out.append(Finding(
+                'index member mismatch', 'error', len(wrong),
+                f'{len(wrong)} {index_symbol} member(s) have a market cap more '
+                f'than {WEIGHT_ERROR_RATIO:.0f}x away from what their fund '
+                f'weight implies. The fund holds a different company: the '
+                f'holding was matched to the wrong ticker by name.',
+                examples(wrong)))
+        moved = g[(g['off'] >= WEIGHT_WARN_RATIO) & (g['off'] < WEIGHT_ERROR_RATIO)]
+        if not moved.empty:
+            out.append(Finding(
+                'index weight disagreement', 'warning', len(moved),
+                f'{len(moved)} {index_symbol} member(s) differ from their fund '
+                f'weight by {WEIGHT_WARN_RATIO:.0f}-{WEIGHT_ERROR_RATIO:.0f}x: '
+                f'a spin-off or split since the filing, or a wrong share count '
+                f'or price.', examples(moved)))
+    return out
+
+
 def run_all(factors: pd.DataFrame | None = None,
             as_of: date | None = None) -> list[Finding]:
     """Every check. Store-level ones always run; factor ones need a frame."""
@@ -402,10 +493,11 @@ def run_all(factors: pd.DataFrame | None = None,
         findings += check_factor_bounds(factors)
         findings += check_infinities(factors)
         findings += check_coverage(factors)
-        try:
-            findings += check_market_cap_agreement(factors)
-        except Exception as exc:                   # noqa: BLE001
-            log.debug('market cap agreement check failed: %s', exc)
+        for check in (check_market_cap_agreement, check_index_weights):
+            try:
+                findings += check(factors)
+            except Exception as exc:               # noqa: BLE001
+                log.debug('%s failed: %s', check.__name__, exc)
 
     order = {'error': 0, 'warning': 1, 'info': 2}
     return sorted(findings, key=lambda f: (order.get(f.severity, 3), -f.count))

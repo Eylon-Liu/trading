@@ -52,6 +52,26 @@ PROFILE_MAX_AGE_DAYS = 7
 # news and not what the market is reacting to now.
 SUE_MAX_AGE_DAYS = 100
 
+# A spin-off leaves the filings describing the company before it. Until
+# statements cover only what remains, a yield divides the old company's
+# earnings by the new one's market cap: Corteva, a seventh of its former size
+# after the seed business left, showed a 14% earnings yield and a
+# book-to-market of 4.7. Each factor is excluded for the years of history it
+# compares, plus SPINOFF_SETTLE_DAYS for the quarter containing the spin to
+# close and its statement to be filed. Ratios within one set of statements
+# (ROE, margins) describe one company consistently and are kept.
+SPINOFF_SPAN_YEARS = {
+    'BOOK_TO_MARKET': 0,
+    'EARNINGS_YIELD': 1, 'FCF_YIELD': 1, 'SALES_YIELD': 1, 'EBIT_TO_EV': 1,
+    'BUYBACK_YIELD': 1, 'DIVIDEND_YIELD': 1,
+    'REVENUE_GROWTH_1Y': 2, 'EARNINGS_GROWTH_1Y': 2,
+    'EQUITY_CAGR_3Y': 3, 'REVENUE_CAGR_3Y': 4, 'EPS_CAGR_3Y': 4,
+}
+SPINOFF_SETTLE_DAYS = 180
+# A distribution worth under ~9% of the company moves a yield by less than
+# the yield's own quarter-to-quarter noise (Honeywell's 0.5% AdvanSix).
+SPINOFF_MATERIAL_RATIO = 1.1
+
 
 # ─────────────────────────────────────────────
 # PRICE-BASED INDICATORS
@@ -264,6 +284,12 @@ def fundamental_factors(tickers: list[str], as_of: date | str,
     """
     as_of = pd.to_datetime(as_of).date()
     facts_all = _facts_all if _facts_all is not None else sec.facts_asof(tickers, as_of)
+    if _splits is None:
+        try:
+            _splits = yahoo.split_factors(sorted(set(tickers)))
+        except Exception as exc:                   # noqa: BLE001
+            log.debug('split lookup failed (%s) — share counts left as filed', exc)
+            _splits = pd.DataFrame()
     fund = F.build_fundamentals(tickers, as_of, facts_all=facts_all,
                                 splits=_splits,
                                 _prev_result=_prev_fund,
@@ -380,7 +406,30 @@ def fundamental_factors(tickers: list[str], as_of: date | str,
     age = (pd.Timestamp(as_of) - pd.to_datetime(fund['last_quarter_filed'])).dt.days
     out['EARNINGS_SURPRISE'] = fund['earnings_surprise'].where(age <= SUE_MAX_AGE_DAYS)
     out['DATA_AS_OF'] = fund['last_filed']
+    _exclude_across_spinoffs(out, _splits, as_of)
     return out
+
+
+def _exclude_across_spinoffs(out: pd.DataFrame, splits: pd.DataFrame | None,
+                             as_of) -> None:
+    """Blank each factor whose history straddles a material spin-off.
+
+    Like the SUE age gate this depends on the as-of date, so it applies here
+    rather than to the fundamentals row the backtest carries across dates.
+    Only spin-offs up to `as_of` count.
+    """
+    sp = F.spinoffs(splits)
+    if sp.empty:
+        return
+    sp = sp[(sp['date'] <= pd.Timestamp(as_of))
+            & (np.abs(np.log(sp['ratio'])) >= np.log(SPINOFF_MATERIAL_RATIO))]
+    if sp.empty:
+        return
+    latest = sp.groupby('ticker')['date'].max().reindex(out.index)
+    age = (pd.Timestamp(as_of) - latest).dt.days
+    for col, years in SPINOFF_SPAN_YEARS.items():
+        if col in out:
+            out.loc[age < years * 365 + SPINOFF_SETTLE_DAYS, col] = np.nan
 
 
 def _div(a: pd.Series, b: pd.Series) -> pd.Series:

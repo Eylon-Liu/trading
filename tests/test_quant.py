@@ -523,6 +523,55 @@ def test_findings_with_bare_name_examples_render():
     assert out['examples'].tolist() == ['ANTM, ATVI', 'ROE', 'MTD=12.0']
 
 
+def _fund(monkeypatch, extra: dict, splits=None):
+    """A 30-name cap-weighted fund, every genuine cap within 3x of its weight."""
+    from quant import validate as V
+    rng = np.random.default_rng(0)
+    weights = {f'N{i}': w for i, w in enumerate(rng.uniform(0.05, 3.0, 30))}
+    caps = {t: w * 6.5e11 * rng.uniform(1 / 3, 3) for t, w in weights.items()}
+    for t, (w, c) in extra.items():
+        weights[t], caps[t] = w, c
+    mem = pd.DataFrame({'index_symbol': 'SPY', 'ticker': list(weights),
+                        'weight': list(weights.values()), 'as_of': '2026-08-28'})
+    splits = splits if splits is not None else pd.DataFrame(
+        columns=['ticker', 'date', 'ratio'])
+    monkeypatch.setattr(V.db, 'read_sql',
+                        lambda sql, *a, **k: splits if 'FROM splits' in sql else mem)
+    return V, pd.DataFrame({'MARKET_CAP': caps})
+
+
+def test_member_matched_to_the_wrong_company_is_an_error(monkeypatch):
+    """CBDY, a $0.6M OTC shell, sat in every S&P 500 snapshot as Target."""
+    V, factors = _fund(monkeypatch, {'CBDY': (0.09, 5.5e5),
+                                     'SPUN': (0.09, 4e9)})   # ~15x: spun off
+    found = {f.check: f for f in V.check_index_weights(factors)}
+    err = found['index member mismatch']
+    assert err.severity == 'error' and [t for t, _ in err.examples] == ['CBDY']
+    warn = found['index weight disagreement']
+    assert warn.severity == 'warning' and [t for t, _ in warn.examples] == ['SPUN']
+
+
+def test_genuine_members_pass_the_weight_check(monkeypatch):
+    V, factors = _fund(monkeypatch, {})
+    assert V.check_index_weights(factors) == []
+
+
+def test_a_spinoff_after_the_holdings_date_explains_the_gap(monkeypatch):
+    """Corteva lost 85% of its size to Vylor after SPY's holdings were filed."""
+    spun = pd.DataFrame([{'ticker': 'CTVA', 'date': '2026-10-01', 'ratio': 6.665}])
+    V, factors = _fund(monkeypatch, {'CTVA': (0.09, 5.3e9)}, splits=spun)
+    assert V.check_index_weights(factors) == []
+    before = spun.assign(date='2026-05-01')       # the weight already saw it
+    V, factors = _fund(monkeypatch, {'CTVA': (0.09, 5.3e9)}, splits=before)
+    assert [f.check for f in V.check_index_weights(factors)] == \
+        ['index weight disagreement']
+
+
+def test_weight_check_needs_enough_names_to_know_the_scale(monkeypatch):
+    V, factors = _fund(monkeypatch, {'CBDY': (0.09, 5.5e5)})
+    assert V.check_index_weights(factors.loc[['CBDY', 'N0', 'N1']]) == []
+
+
 def test_utility_total_revenue_tag_beats_lease_income():
     """DTE files its revenue only as RegulatedAndUnregulatedOperatingRevenue.
 
