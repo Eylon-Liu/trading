@@ -29,6 +29,7 @@ import logging
 import re
 from datetime import date, datetime
 
+import numpy as np
 import pandas as pd
 from bs4 import BeautifulSoup
 from lxml import etree
@@ -90,6 +91,7 @@ TICKER_RENAMES: dict[str, str] = {
     'CTL': 'LUMN', 'MYL': 'VTRS', 'UTX': 'RTX', 'ADS': 'BFH', 'GPS': 'GAP',
     'PKI': 'RVTY', 'ARNC': 'HWM', 'CDAY': 'DAY', 'VIAC': 'PARA',
     'DISCA': 'WBD', 'DISCK': 'WBD', 'BK': 'BNY', 'MMC': 'MRSH', 'FI': 'FISV',
+    'EQR': 'VMRK', 'PSKY': 'SKYD',
 }
 
 
@@ -247,6 +249,12 @@ def _cusip_to_ticker_map() -> dict[str, str]:
     OTC penny stock) both become "target", and CBDY entered the S&P 500 at
     a 0.09% weight. Index ETFs hold only listed shares, so OTC and
     exchange-less tickers are never candidates.
+
+    The SEC file carries today's names only, while a fund keeps filing under
+    the old one for a while: Franklin Resources became Franklin Templeton in
+    August 2026 and SPY's holdings still said Franklin Resources, which would
+    have dropped BEN from the index. Former names of the companies already in
+    the store are added, without overriding any current name.
     """
     payload = http.fetch_json('https://www.sec.gov/files/company_tickers_exchange.json',
                               category='members', ttl=60 * 60 * 24 * 7)
@@ -261,6 +269,22 @@ def _cusip_to_ticker_map() -> dict[str, str]:
         tk = normalize_ticker(row[cols['ticker']])
         if key and tk:
             out.setdefault(key, tk)
+
+    listed = set(out.values())
+    try:
+        former = db.read_sql('SELECT ticker, former_names FROM securities '
+                             'WHERE former_names IS NOT NULL')
+    except Exception as exc:                       # noqa: BLE001
+        log.debug('former names unavailable: %s', exc)
+        former = pd.DataFrame(columns=['ticker', 'former_names'])
+    for r in former.itertuples():
+        tk = normalize_ticker(r.ticker)
+        if tk not in listed:
+            continue
+        for name in str(r.former_names).split('|'):
+            key = _normalize_company(name)
+            if key:
+                out.setdefault(key, tk)
     return out
 
 
@@ -345,7 +369,16 @@ def nport_holdings(index_symbol: str, max_filings: int = 40) -> pd.DataFrame:
         log.info('%s N-PORT: %d holdings unmatched to a ticker', index_symbol, unmatched)
     if skipped_series:
         log.info('%s N-PORT: %d filings skipped (different series)', index_symbol, skipped_series)
-    return pd.DataFrame(rows)
+    if not rows:
+        return pd.DataFrame()
+    # A dual-class company is one holding line per class under one name
+    # ("Alphabet Inc" twice), and both lines map to the same ticker. The rows
+    # used to overwrite each other, so FOXA carried the Class B line's weight.
+    # One ticker per company keeps it from being ranked twice; its weight is
+    # the company's total.
+    df = pd.DataFrame(rows)
+    keys = ['index_symbol', 'ticker', 'as_of', 'period_end', 'source', 'confidence']
+    return df.groupby(keys, as_index=False, dropna=False)['weight'].sum(min_count=1)
 
 
 # ─────────────────────────────────────────────
@@ -419,7 +452,7 @@ def backfill(index_symbol: str, start: date, end: date | None = None,
         log.info('%s: %d snapshot(s) unchanged, not stored', index_symbol,
                  skipped)
 
-    nport = nport_holdings(index_symbol)
+    nport = _without_stored_duplicates(index_symbol, nport_holdings(index_symbol))
     if not nport.empty:
         written += db.upsert(db.index_members, [
             {k: v for k, v in r.items() if k != 'period_end'}
@@ -429,6 +462,51 @@ def backfill(index_symbol: str, start: date, end: date | None = None,
 
     db.record_ingest('members', index_symbol, rows=written)
     return written
+
+
+def _without_stored_duplicates(index_symbol: str, nport: pd.DataFrame) -> pd.DataFrame:
+    """
+    Drop re-parsed holdings that a stored snapshot already holds by another ticker.
+
+    Every ingest re-parses the recent filings, and the name map moves with
+    renames: "Equity Residential" was EQR when its snapshots were stored and
+    maps to VMRK (Vivmark Residential) now. Upserting the new answer beside
+    the stored one put the company in 27 snapshots twice. A stored row
+    describes the snapshot in the symbols of its day, and current_symbol
+    maps them to today's, so it wins. The same holding is recognised by its
+    current symbol or by a weight equal to twelve digits.
+    """
+    if nport.empty:
+        return nport
+    stored = db.read_sql(
+        "SELECT ticker, as_of, weight FROM index_members "
+        "WHERE index_symbol = :i AND source = 'nport'", {'i': index_symbol})
+    if stored.empty:
+        return nport
+    stored['as_of'] = pd.to_datetime(stored['as_of']).dt.date
+    seen: dict = {}
+    for r in stored.itertuples():
+        snap = seen.setdefault(r.as_of, {'tickers': set(), 'symbols': set(), 'weights': []})
+        snap['tickers'].add(r.ticker)
+        snap['symbols'].add(current_symbol(r.ticker))
+        if r.weight is not None and np.isfinite(r.weight):
+            snap['weights'].append(r.weight)
+
+    def duplicate(r) -> bool:
+        snap = seen.get(r.as_of)
+        if snap is None or r.ticker in snap['tickers']:
+            return False
+        if current_symbol(r.ticker) in snap['symbols']:
+            return True
+        w = r.weight
+        return w is not None and np.isfinite(w) and any(
+            abs(w - x) <= 1e-12 * abs(w) for x in snap['weights'])
+
+    dup = nport.apply(duplicate, axis=1)
+    if dup.any():
+        log.info('%s N-PORT: %d re-parsed holding(s) already stored under another '
+                 'ticker, kept as stored', index_symbol, int(dup.sum()))
+    return nport[~dup]
 
 
 def members_asof(index_symbol: str, as_of: date | str,

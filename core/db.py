@@ -44,6 +44,9 @@ securities = Table(
     Column('is_adr', Integer, default=0),
     Column('first_seen', Date),
     Column('last_updated', DateTime),
+    # Earlier legal names, "|"-separated, from SEC submissions. Fund holdings
+    # are matched by name, and a fund keeps filing under the old one.
+    Column('former_names', String),
 )
 
 # Point-in-time index membership. `as_of` is the date the membership was

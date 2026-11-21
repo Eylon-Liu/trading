@@ -49,7 +49,10 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 # 17: equity smaller than half a year's earnings no longer yields ROE/ROIC/D/E.
 # 18: spin-offs the provider records as splits no longer inflate share counts
 # after the event, and value/growth factors are excluded across them.
-CODE_VERSION = 18
+# 19: a shell's cover-page share count (Fox's 1, Viatris's 100) or one that
+# newer averages contradict no longer prices the company; spin-off factors
+# below 1 count as material and drop the counts filed before them.
+CODE_VERSION = 19
 
 # Entries are self-invalidating via the data version, so this only bounds
 # unbounded growth from many one-off as-of dates.

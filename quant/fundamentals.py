@@ -432,6 +432,38 @@ def _fresh_share_value(facts: pd.DataFrame, concept: str, as_of,
     return value if age <= MAX_SHARE_COUNT_AGE_DAYS else np.nan
 
 
+# A newly formed company's first cover page states the shell it was before
+# the transaction: Fox Corporation reported 1 share outstanding before its
+# spin-off, Viatris 100 before its merger. Neither yet had a year of EPS to
+# cross-check against, and later cover pages listed the share classes
+# separately, so the shell's count stayed "latest" for months and priced
+# both near $0. No exchange-listed company here has fewer shares than this
+# (Biglari Class A, the smallest, has about 200,000).
+MIN_LISTED_SHARES = 100_000
+# A weighted average filed after the cover page and this far from it is the
+# more current figure: the cover count no longer describes the company.
+COVER_SUPERSEDED_RATIO = 3.0
+
+
+def _cover_superseded(facts: pd.DataFrame, cover: float, as_of,
+                      memo: dict | None) -> bool:
+    """True when the cover-page count is a shell's or newer figures contradict it."""
+    if cover < MIN_LISTED_SHARES:
+        return True
+    cover_filed = _latest_filed_date(facts, 'shares_outstanding', memo)
+    if cover_filed is None:
+        return False
+    for concept in ('shares_diluted', 'shares_basic'):
+        filed = _latest_filed_date(facts, concept, memo)
+        if filed is None or pd.Timestamp(filed) <= pd.Timestamp(cover_filed):
+            continue
+        avg = _fresh_share_value(facts, concept, as_of, memo)
+        if np.isfinite(avg) and not (1 / COVER_SUPERSEDED_RATIO
+                                     <= cover / avg <= COVER_SUPERSEDED_RATIO):
+            return True
+    return False
+
+
 # A reported share count is accepted only if an independent figure derived
 # from EPS agrees within this band. Measured agreement on healthy filers is
 # 0.95-1.00x, so 25% is loose enough for rounding and share-class rounding
@@ -478,6 +510,8 @@ def share_count(facts: pd.DataFrame, memo: dict | None = None,
     """
     chosen = np.nan
     exact = _fresh_share_value(facts, 'shares_outstanding', as_of, memo)
+    if np.isfinite(exact) and _cover_superseded(facts, exact, as_of, memo):
+        exact = np.nan
     if np.isfinite(exact):
         chosen = exact
     else:
@@ -492,6 +526,8 @@ def share_count(facts: pd.DataFrame, memo: dict | None = None,
             b_filed = _latest_filed_date(facts, 'shares_basic', memo)
             chosen = (basic if (d_filed is not None and b_filed is not None
                                 and b_filed > d_filed) else diluted)
+    if np.isfinite(chosen) and chosen < MIN_LISTED_SHARES:
+        return np.nan                 # every count on file is the shell's
 
     if not crosscheck or not np.isfinite(chosen):
         return chosen
@@ -768,6 +804,13 @@ def undo_past_spinoffs(facts: pd.DataFrame, splits: pd.DataFrame | None,
 
     Only events up to `as_of` are undone, so a historical date is priced
     exactly as it was then.
+
+    A factor below 1 has a reverse split folded in (a distribution only
+    lowers the price), and the ratio alone does not say how many shares it
+    left: Honeywell's 0.9535 was a 1-for-2 reverse split and a spin-off of
+    about half the company. Counts filed before such an event are dropped once
+    it has passed, so the market cap is missing until a post-event filing
+    states the new count, rather than wrong by the reverse split.
     """
     sp = spinoffs(splits)
     if facts.empty or sp.empty:
@@ -792,7 +835,8 @@ def undo_past_spinoffs(facts: pd.DataFrame, splits: pd.DataFrame | None,
     down = factor.index.intersection(facts.index[is_per_share])
     facts.loc[up, 'val'] /= factor[up]
     facts.loc[down, 'val'] *= factor[down]
-    return facts
+    unknown_basis = pd.Index(merged.loc[merged['ratio'] < 1, '_idx'].unique())
+    return facts.drop(unknown_basis.intersection(facts.index[is_share]))
 
 
 def _valid_until(facts: pd.DataFrame, memo: dict, ticker: str,

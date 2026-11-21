@@ -291,6 +291,186 @@ def check_split_coverage() -> list[Finding]:
         suspects[:8])]
 
 
+# How close a filed share-count change must come to an explanation (the
+# event's ratio, or no change at all) to confirm it. Weeks of buybacks or
+# vesting move a count a few percent; a merger moves it tens.
+SPLIT_CONFIRM_TOL = 0.10
+# Below this an event barely moves the count, and ordinary issuance can
+# imitate it in either direction.
+SPLIT_JUDGE_RATIO = 1.25
+
+
+def _shares_around(g: pd.DataFrame, when: pd.Timestamp) -> float:
+    """Ratio of the first count filed after `when` to the last filed before."""
+    before = g[(g['filed'] < when) & (g['filed'] >= when - pd.Timedelta(days=400))]
+    after = g[(g['filed'] > when) & (g['filed'] <= when + pd.Timedelta(days=200))]
+    if before.empty or after.empty:
+        return np.nan
+    b = before.sort_values(['filed', 'period_end']).iloc[-1]['val']
+    a = after.sort_values(['filed', 'period_end']).iloc[0]['val']
+    return a / b if b > 0 else np.nan
+
+
+def check_split_events() -> list[Finding]:
+    """
+    Every split on record against the share counts filed around it.
+
+    The provider records a spin-off as a split, so its split table mixes the
+    two, and the pipeline tells them apart by the ratio (is_share_split).
+    The filings settle it independently: a split multiplies the share count
+    by its ratio, a spin-off leaves it where it was. An event classified one
+    way whose filings show the other is an error, because every share count
+    filed before it is restated by the wrong factor. Treated as a spin-off,
+    a real split leaves the old count against a price already divided by the
+    ratio; treated as a split, a spin-off multiplies a count that never moved.
+    """
+    from quant.fundamentals import is_share_split
+    events = db.read_sql('SELECT ticker, date, ratio FROM splits',
+                         parse_dates=['date'])
+    if events.empty:
+        return []
+    shares = db.read_sql("""
+        SELECT ticker, concept, period_end, filed, val FROM sec_facts
+        WHERE concept IN ('shares_outstanding', 'shares_diluted') AND val > 0
+          AND form IN ('10-K', '10-Q', '10-K/A', '10-Q/A', '20-F', '40-F')
+    """, parse_dates=['period_end', 'filed'])
+    by_ticker = {k: g for k, g in shares.groupby(['ticker', 'concept'])}
+
+    wrong, unclear, checked = [], [], 0
+    tol = np.log(1 + SPLIT_CONFIRM_TOL)
+    for e in events.itertuples():
+        if not (np.isfinite(e.ratio) and e.ratio > 0):
+            continue
+        split = is_share_split(e.ratio)
+        # Too small to tell "moved by the ratio" from "did not move", except
+        # below 1, where a folded reverse split moves the count by a lot.
+        if e.ratio >= 1 and np.log(e.ratio) < np.log(SPLIT_JUDGE_RATIO):
+            continue
+        obs = np.nan
+        for concept in ('shares_outstanding', 'shares_diluted'):
+            g = by_ticker.get((e.ticker, concept))
+            if g is not None:
+                obs = _shares_around(g, e.date)
+                if np.isfinite(obs):
+                    break
+        if not np.isfinite(obs):
+            continue
+        checked += 1
+        moved = abs(np.log(obs / e.ratio)) < tol       # the count took the ratio
+        still = abs(np.log(obs)) < tol                  # the count never moved
+        # A factor below 1 folds a reverse split into a spin-off: the count
+        # moves by a whole fraction, and the rest of the ratio is the spin.
+        k = round(1 / obs) if obs < 1 else 0
+        folded = (not split and e.ratio < 1 and k >= 2
+                  and abs(np.log(obs * k)) < tol and e.ratio * k > 1)
+        label = f'{e.date.date()} {e.ratio:.4g} filed {obs:.3g}x'
+        if split and still and not moved:
+            wrong.append((e.ticker, f'{label}: a split the count never made'))
+        elif not split and moved and not still:
+            wrong.append((e.ticker, f'{label}: a split read as a spin-off'))
+        elif not (moved if split else still or folded):
+            unclear.append((e.ticker, label))
+
+    out: list[Finding] = []
+    if wrong:
+        out.append(Finding(
+            'split misread', 'error', len(wrong),
+            f'{len(wrong)} split-table event(s) are classified against what the '
+            f'filings show. Every share count filed before each one is restated '
+            f'by the wrong factor, so its market cap and yields are wrong by '
+            f'the ratio.', wrong[:8]))
+    if unclear:
+        out.append(Finding(
+            'split unconfirmed', 'info', len(unclear),
+            f'{len(unclear)} event(s) changed the share count by neither their '
+            f'ratio nor nothing: usually a merger or large issuance in the same '
+            f'quarter. Confirm by hand if the name screens oddly.',
+            unclear[:8]))
+    if checked and not wrong:
+        out.append(Finding(
+            'split events confirmed', 'info', checked,
+            f'{checked} material split or spin-off event(s) checked against the '
+            f'share counts filed around them; none is misclassified.'))
+    return out
+
+
+def check_index_duplicates() -> list[Finding]:
+    """
+    One fund holding stored under two tickers in the same snapshot.
+
+    A fund's weights are given to twelve digits, so two holdings with the same
+    weight are one holding matched twice, and two tickers of one company are
+    one company ranked twice. Snapshots ingested with different name maps kept
+    both answers: Brown-Forman sat in 27 S&P 500 snapshots as BF-A and BF-B,
+    Molson Coors as TAP and TAP-A, Mid-America as MAA and MAAI.
+    """
+    df = db.read_sql("""
+        SELECT a.index_symbol, a.as_of, a.ticker AS a, b.ticker AS b
+        FROM index_members a
+        JOIN index_members b
+          ON a.index_symbol = b.index_symbol AND a.as_of = b.as_of
+         AND a.source = b.source AND a.ticker < b.ticker
+        LEFT JOIN securities sa ON sa.ticker = a.ticker
+        LEFT JOIN securities sb ON sb.ticker = b.ticker
+        WHERE a.source = 'nport'
+          AND (ABS(a.weight - b.weight) <= 1e-12 * ABS(a.weight)
+               OR (sa.cik IS NOT NULL AND sa.cik = sb.cik))
+    """)
+    if df.empty:
+        return []
+    pairs = df.groupby(['index_symbol', 'a', 'b']).size().sort_values(ascending=False)
+    return [Finding(
+        'duplicate index holding', 'error', len(df),
+        f'{len(df)} snapshot row pair(s) hold one company under two tickers, '
+        f'so it is in the universe twice. Keep the class the fund holds and '
+        f'delete the other.',
+        [(f'{i} {a}+{b}', f'{n} snapshots') for (i, a, b), n in pairs.head(8).items()])]
+
+
+def check_ticker_lineage() -> list[Finding]:
+    """
+    Tickers whose stored filings come from two companies at once.
+
+    A ticker's history may span CIKs when a company reorganizes under a new
+    holding company, and then the old CIK stops reporting as the new one
+    starts. A CIK that kept reporting years into the current registrant's
+    history is another company that once used the ticker, and its facts
+    interleave with the real ones: Physicians Realty's 135M shares sat in
+    Healthpeak's DOC series beside its 467M.
+    """
+    df = db.read_sql("""
+        SELECT f.ticker, f.cik, s.cik AS primary_cik,
+               MIN(f.filed) AS first_filed, MAX(f.filed) AS last_filed
+        FROM sec_facts f JOIN securities s ON s.ticker = f.ticker
+        WHERE f.form IN ('10-K', '10-Q', '20-F', '40-F')
+          AND f.ticker IN (SELECT ticker FROM sec_facts
+                           GROUP BY ticker HAVING COUNT(DISTINCT cik) > 1)
+        GROUP BY f.ticker, f.cik
+    """, parse_dates=['first_filed', 'last_filed'])
+    if df.empty:
+        return []
+    from data.sec import LINEAGE_OVERLAP_DAYS
+    bad = []
+    for ticker, g in df.groupby('ticker'):
+        prim = g[g['cik'] == g['primary_cik']]
+        if prim.empty:
+            continue
+        start = prim['first_filed'].iloc[0]
+        for r in g[g['cik'] != g['primary_cik']].itertuples():
+            overlap = (r.last_filed - start).days
+            if overlap > LINEAGE_OVERLAP_DAYS:
+                bad.append((ticker, f'CIK {r.cik.lstrip("0")} until '
+                                    f'{r.last_filed.date()}, {overlap // 365}y overlap'))
+    if not bad:
+        return []
+    return [Finding(
+        'mixed company filings', 'error', len(bad),
+        f'{len(bad)} ticker(s) hold facts from a second company that reported '
+        f'alongside the current one, not before it. Its share counts and '
+        f'statements interleave with the real ones. Delete that CIK\'s rows '
+        f'and re-ingest; cik_lineage now excludes it.', bad[:8])]
+
+
 # Splits are declared in simple ratios. Share counts are *weighted averages*
 # over the period, so a split mid-quarter blends the two bases and the observed
 # ratio lands near the declared one rather than on it — Lam Research's 10-for-1
@@ -428,50 +608,97 @@ def check_index_weights(factors: pd.DataFrame | None = None,
     """)
     if mem.empty:
         return []
-
-    from data.members import current_symbol
-    from quant.fundamentals import spinoffs
-    spun = spinoffs(db.read_sql('SELECT ticker, date, ratio FROM splits'))
+    spun = _spinoffs_on_record()
     cap = pd.to_numeric(factors['MARKET_CAP'], errors='coerce')
     out: list[Finding] = []
     for index_symbol, g in mem.groupby('index_symbol'):
-        # A weight from before a spin-off describes the company before it:
-        # Corteva's matched its size with the seed business still inside.
-        # Put the distributed value back before comparing. N-PORT is due 60
-        # days after the date its holdings describe.
-        held = pd.Timestamp(g['as_of'].iloc[0]) - pd.Timedelta(days=60)
-        since = spun[spun['date'] > held].groupby('ticker')['ratio'].prod()
-        sym = g['ticker'].map(current_symbol)
-        g = g.assign(cap=sym.map(cap) * sym.map(since).fillna(1.0))
-        g = g[g['cap'] > 0]
-        if len(g) < min_names:              # too few to know the fund's scale
+        off = _weight_outliers(g, cap, spun, pd.Timestamp.today(), min_names)
+        out += _weight_findings(index_symbol, off,
+                                lambda r: f'{_usd(r.cap)} vs {_usd(r.implied)} implied')
+    return out
+
+
+def check_index_weights_history(index_symbol: str = 'SPY',
+                                min_names: int = 20) -> list[Finding]:
+    """
+    The weight check at every stored holdings snapshot, not only the latest.
+
+    Each snapshot is compared with the market cap computed for its own filing
+    date, so this audits more than the name match: a historical share count
+    restated by the wrong split factor, two companies' filings interleaved
+    under one ticker, or a units error in a filing all put a past market cap
+    orders of magnitude from the fund's weight. It builds fundamentals once
+    per snapshot, so it is slow (a few seconds each) and is not part of
+    run_all.
+    """
+    from quant import factors as FA
+    snaps = db.read_sql("""
+        SELECT ticker, weight, as_of FROM index_members
+        WHERE source = 'nport' AND weight > 0 AND UPPER(index_symbol) = UPPER(:i)
+    """, {'i': index_symbol}, parse_dates=['as_of'])
+    if snaps.empty:
+        return []
+    from data.members import current_symbols
+    spun = _spinoffs_on_record()
+    hits = []
+    for when, g in snaps.groupby('as_of'):
+        names = sorted(set(current_symbols(g['ticker'].tolist())))
+        fund = FA.fundamental_factors(names, when.date())
+        if fund.empty or 'MARKET_CAP' not in fund:
             continue
-        per_point = g['cap'] / g['weight']
-        implied = g['weight'] * per_point.median()
-        off = np.maximum(g['cap'] / implied, implied / g['cap'])
-        g = g.assign(implied=implied, off=off).sort_values('off', ascending=False)
+        off = _weight_outliers(g, fund['MARKET_CAP'], spun, when, min_names)
+        hits.append(off.assign(when=when.date()))
+    if not hits:
+        return []
+    return _weight_findings(f'historical {index_symbol}', pd.concat(hits),
+                            lambda r: f'{r.when} {_usd(r.cap)} vs {_usd(r.implied)}')
 
-        def examples(rows):
-            return [(r.ticker, f'{_usd(r.cap)} vs {_usd(r.implied)} implied')
-                    for r in rows.head(6).itertuples()]
 
-        wrong = g[g['off'] >= WEIGHT_ERROR_RATIO]
-        if not wrong.empty:
-            out.append(Finding(
-                'index member mismatch', 'error', len(wrong),
-                f'{len(wrong)} {index_symbol} member(s) have a market cap more '
-                f'than {WEIGHT_ERROR_RATIO:.0f}x away from what their fund '
-                f'weight implies. The fund holds a different company: the '
-                f'holding was matched to the wrong ticker by name.',
-                examples(wrong)))
-        moved = g[(g['off'] >= WEIGHT_WARN_RATIO) & (g['off'] < WEIGHT_ERROR_RATIO)]
-        if not moved.empty:
-            out.append(Finding(
-                'index weight disagreement', 'warning', len(moved),
-                f'{len(moved)} {index_symbol} member(s) differ from their fund '
-                f'weight by {WEIGHT_WARN_RATIO:.0f}-{WEIGHT_ERROR_RATIO:.0f}x: '
-                f'a spin-off or split since the filing, or a wrong share count '
-                f'or price.', examples(moved)))
+def _spinoffs_on_record() -> pd.DataFrame:
+    from quant.fundamentals import spinoffs
+    return spinoffs(db.read_sql('SELECT ticker, date, ratio FROM splits'))
+
+
+def _weight_outliers(g: pd.DataFrame, cap: pd.Series, spun: pd.DataFrame,
+                     as_of: pd.Timestamp, min_names: int) -> pd.DataFrame:
+    """One snapshot's members, with how far each is from its implied size."""
+    from data.members import current_symbol
+    # A weight from before a spin-off describes the company before it:
+    # Corteva's matched its size with the seed business still inside. Put
+    # the distributed value back before comparing. N-PORT is due 60 days
+    # after the date its holdings describe.
+    held = pd.Timestamp(g['as_of'].iloc[0]) - pd.Timedelta(days=60)
+    since = spun[(spun['date'] > held) & (spun['date'] <= pd.Timestamp(as_of))]
+    since = since.groupby('ticker')['ratio'].prod()
+    sym = g['ticker'].map(current_symbol)
+    g = g.assign(ticker=sym, cap=sym.map(cap) * sym.map(since).fillna(1.0))
+    g = g[g['cap'] > 0]
+    if len(g) < min_names:                   # too few to know the fund's scale
+        return g.iloc[0:0].assign(implied=[], off=[])
+    implied = g['weight'] * (g['cap'] / g['weight']).median()
+    off = np.maximum(g['cap'] / implied, implied / g['cap'])
+    return g.assign(implied=implied, off=off).sort_values('off', ascending=False)
+
+
+def _weight_findings(label: str, g: pd.DataFrame, describe) -> list[Finding]:
+    out: list[Finding] = []
+    wrong = g[g['off'] >= WEIGHT_ERROR_RATIO]
+    if not wrong.empty:
+        out.append(Finding(
+            'index member mismatch', 'error', len(wrong),
+            f'{len(wrong)} {label} member(s) have a market cap more than '
+            f'{WEIGHT_ERROR_RATIO:.0f}x away from what their fund weight '
+            f'implies. Either the holding was matched to the wrong company by '
+            f'name, or our share count for it is wrong by orders of magnitude.',
+            [(r.ticker, describe(r)) for r in wrong.head(8).itertuples()]))
+    moved = g[(g['off'] >= WEIGHT_WARN_RATIO) & (g['off'] < WEIGHT_ERROR_RATIO)]
+    if not moved.empty:
+        out.append(Finding(
+            'index weight disagreement', 'warning', len(moved),
+            f'{len(moved)} {label} member(s) differ from their fund weight by '
+            f'{WEIGHT_WARN_RATIO:.0f}-{WEIGHT_ERROR_RATIO:.0f}x: a split or '
+            f'spin-off read wrongly, or a wrong share count or price.',
+            [(r.ticker, describe(r)) for r in moved.head(8).itertuples()]))
     return out
 
 
@@ -479,7 +706,9 @@ def run_all(factors: pd.DataFrame | None = None,
             as_of: date | None = None) -> list[Finding]:
     """Every check. Store-level ones always run; factor ones need a frame."""
     findings: list[Finding] = []
-    for check in (check_price_sanity, check_filing_dates, check_split_coverage):
+    for check in (check_price_sanity, check_filing_dates, check_split_coverage,
+                  check_split_events, check_ticker_lineage,
+                  check_index_duplicates):
         try:
             findings += check()
         except Exception as exc:                   # noqa: BLE001

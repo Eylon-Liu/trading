@@ -86,6 +86,40 @@ _lineage_cache: dict[str, list[str]] = {}
 _CIK_RE = re.compile(r'CIK=(\d{10})')
 
 
+# A predecessor stops reporting when its successor starts: Bunge's old CIK
+# filed its last 10-Q in October 2023 and the new one its first a month later.
+# A CIK still reporting years into the current registrant's history is a
+# different company that once used the ticker. Physicians Realty filed as DOC
+# until its 2024 merger into Healthpeak, which then took the ticker, and the
+# union put two REITs' share counts in one series.
+LINEAGE_OVERLAP_DAYS = 365
+_REPORT_FORMS = ('10-K', '10-Q', '20-F', '40-F')
+
+
+def _report_span(cik: str) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """First and last periodic report this CIK filed, from its submissions."""
+    recent = ((_submissions(cik) or {}).get('filings') or {}).get('recent') or {}
+    dates = [d for f, d in zip(recent.get('form', []), recent.get('filingDate', []))
+             if str(f).split('/')[0] in _REPORT_FORMS]
+    if not dates:
+        return None
+    ds = pd.to_datetime(dates)
+    return ds.min(), ds.max()
+
+
+def _is_predecessor(cik: str, primary: str, ticker: str) -> bool:
+    """True unless `cik` kept reporting well into `primary`'s own history."""
+    old, new = _report_span(cik), _report_span(primary)
+    if old is None or new is None:
+        return True                   # cannot tell; keep the history
+    if old[1] <= new[0] + pd.Timedelta(days=LINEAGE_OVERLAP_DAYS):
+        return True
+    log.warning('%s: CIK %s reported until %s, years into CIK %s (from %s) — '
+                'a different company that once used the ticker; excluded',
+                ticker, cik, old[1].date(), primary, new[0].date())
+    return False
+
+
 def cik_lineage(ticker: str) -> list[str]:
     """
     Every CIK that has filed under this ticker, newest registrant first.
@@ -122,6 +156,9 @@ def cik_lineage(ticker: str) -> list[str]:
         for found in _CIK_RE.findall(atom):
             if found not in ciks:
                 ciks.append(found)
+    if primary and len(ciks) > 1:
+        ciks = [primary] + [c for c in ciks[1:]
+                            if _is_predecessor(c, primary, key)]
 
     if len(ciks) > 1:
         log.info('%s spans %d CIKs (successor-issuer reorg): %s',
@@ -280,6 +317,9 @@ def update_securities(tickers: list[str]) -> int:
                 'exchange': exchanges[0] if exchanges else None,
                 'country': business.get('country') or 'US',
                 'is_adr': 0,
+                'former_names': '|'.join(
+                    f['name'] for f in payload.get('formerNames') or []
+                    if f.get('name')) or None,
                 'first_seen': date.today(),
                 'last_updated': pd.Timestamp.utcnow().to_pydatetime().replace(tzinfo=None),
             })

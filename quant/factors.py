@@ -69,7 +69,11 @@ SPINOFF_SPAN_YEARS = {
 }
 SPINOFF_SETTLE_DAYS = 180
 # A distribution worth under ~9% of the company moves a yield by less than
-# the yield's own quarter-to-quarter noise (Honeywell's 0.5% AdvanSix).
+# the yield's own quarter-to-quarter noise (Honeywell's 0.5% AdvanSix). A
+# factor below 1 is always material: a distribution only lowers the price, so
+# one below 1 has a reverse split folded in and understates the spin-off.
+# Honeywell's 1-for-2 reverse split and its Aerospace spin-off, about half
+# the company, arrived together as 0.9535.
 SPINOFF_MATERIAL_RATIO = 1.1
 
 
@@ -422,7 +426,7 @@ def _exclude_across_spinoffs(out: pd.DataFrame, splits: pd.DataFrame | None,
     if sp.empty:
         return
     sp = sp[(sp['date'] <= pd.Timestamp(as_of))
-            & (np.abs(np.log(sp['ratio'])) >= np.log(SPINOFF_MATERIAL_RATIO))]
+            & ((sp['ratio'] >= SPINOFF_MATERIAL_RATIO) | (sp['ratio'] < 1))]
     if sp.empty:
         return
     latest = sp.groupby('ticker')['date'].max().reindex(out.index)
