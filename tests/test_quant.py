@@ -230,11 +230,11 @@ def _share_facts(rows):
 def test_share_count_prefers_diluted_when_both_current():
     facts = _share_facts([
         {'concept': 'shares_diluted', 'period_start': '2026-01-01',
-         'period_end': '2026-03-31', 'filed': '2026-04-30', 'val': 1000.0},
+         'period_end': '2026-03-31', 'filed': '2026-04-30', 'val': 1000.0e6},
         {'concept': 'shares_basic', 'period_start': '2026-01-01',
-         'period_end': '2026-03-31', 'filed': '2026-04-30', 'val': 990.0},
+         'period_end': '2026-03-31', 'filed': '2026-04-30', 'val': 990.0e6},
     ])
-    assert F.share_count(facts) == 1000.0
+    assert F.share_count(facts) == 1000.0e6
 
 
 def test_share_count_falls_back_when_the_diluted_tag_goes_stale():
@@ -245,30 +245,30 @@ def test_share_count_falls_back_when_the_diluted_tag_goes_stale():
     """
     facts = _share_facts([
         {'concept': 'shares_diluted', 'period_start': '2013-01-01',
-         'period_end': '2013-12-31', 'filed': '2014-02-26', 'val': 4419.0},
+         'period_end': '2013-12-31', 'filed': '2014-02-26', 'val': 4419.0e6},
         {'concept': 'shares_basic', 'period_start': '2026-04-01',
-         'period_end': '2026-06-30', 'filed': '2026-08-03', 'val': 4174.0},
+         'period_end': '2026-06-30', 'filed': '2026-08-03', 'val': 4174.0e6},
     ])
-    assert F.share_count(facts) == 4174.0
+    assert F.share_count(facts) == 4174.0e6
 
 
 def test_share_count_handles_a_missing_tag_either_way():
     only_basic = _share_facts([
         {'concept': 'shares_basic', 'period_start': '2026-01-01',
-         'period_end': '2026-03-31', 'filed': '2026-04-30', 'val': 500.0}])
-    assert F.share_count(only_basic) == 500.0
+         'period_end': '2026-03-31', 'filed': '2026-04-30', 'val': 500.0e6}])
+    assert F.share_count(only_basic) == 500.0e6
 
     only_diluted = _share_facts([
         {'concept': 'shares_diluted', 'period_start': '2026-01-01',
-         'period_end': '2026-03-31', 'filed': '2026-04-30', 'val': 500.0}])
-    assert F.share_count(only_diluted) == 500.0
+         'period_end': '2026-03-31', 'filed': '2026-04-30', 'val': 500.0e6}])
+    assert F.share_count(only_diluted) == 500.0e6
 
 
 def test_share_count_is_nan_when_neither_tag_exists():
     import numpy as np
     facts = _share_facts([
         {'concept': 'revenue', 'period_start': '2026-01-01',
-         'period_end': '2026-03-31', 'filed': '2026-04-30', 'val': 1.0}])
+         'period_end': '2026-03-31', 'filed': '2026-04-30', 'val': 1.0e6}])
     assert np.isnan(F.share_count(facts))
 
 

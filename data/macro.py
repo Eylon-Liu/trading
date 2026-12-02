@@ -42,6 +42,13 @@ SERIES: dict[str, tuple[str, str]] = {
     'DFF': ('Fed funds rate', '%'),
 }
 
+# Yahoo Finance tickers that mirror FRED series — used to fill the 1-day
+# FRED publication lag so the morning report shows yesterday's close.
+_YAHOO_FALLBACK: dict[str, str] = {
+    'VIXCLS': '^VIX',
+    'DGS10': '^TNX',
+}
+
 CSV_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv'
 API_URL = 'https://api.stlouisfed.org/fred/series/observations'
 HISTORY_START = date(2000, 1, 1)
@@ -162,6 +169,19 @@ def _value_at(s: pd.Series, when: pd.Timestamp) -> float:
     return float(before.iloc[-1]) if len(before) else np.nan
 
 
+def _yahoo_latest(yahoo_ticker: str, as_of: date) -> tuple[date, float] | None:
+    """Most recent close for a Yahoo ticker up to `as_of`."""
+    from data import yahoo
+    df = yahoo._fetch_chart(yahoo_ticker, period='5d', ttl=3600)
+    if df.empty:
+        return None
+    df = df[df['date'].dt.date <= as_of].sort_values('date')
+    if df.empty:
+        return None
+    row = df.iloc[-1]
+    return row['date'].date(), float(row['close'])
+
+
 def snapshot(as_of: date | str) -> pd.DataFrame:
     """Latest level per series with 1-week and 1-month changes."""
     as_of = pd.Timestamp(pd.to_datetime(as_of).date())
@@ -170,6 +190,17 @@ def snapshot(as_of: date | str) -> pd.DataFrame:
         s = series(sid, as_of - pd.Timedelta(days=70), as_of)
         if s.empty:
             continue
+        # Fill the FRED publication lag from Yahoo when available.
+        fred_latest = s.index[-1].date() if len(s) else None
+        if (fred_latest and fred_latest < as_of.date()
+                and sid in _YAHOO_FALLBACK):
+            try:
+                yq = _yahoo_latest(_YAHOO_FALLBACK[sid], as_of.date())
+                if yq and yq[0] > fred_latest:
+                    s.loc[pd.Timestamp(yq[0])] = yq[1]
+                    s = s.sort_index()
+            except Exception:                        # noqa: BLE001
+                log.debug('Yahoo fallback failed for %s', sid)
         now = _value_at(s, as_of)
         rows.append({
             'series_id': sid, 'label': label, 'unit': unit,
