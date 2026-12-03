@@ -107,6 +107,7 @@ CACHE_TTL_SECONDS = {
     'prices': 60 * 60 * 6,
     'sec_facts': 60 * 60 * 24 * 7,
     'submissions': 60 * 60 * 24,
+    'lineage': 60 * 60 * 24 * 90,
     'profile': 60 * 60 * 12,
     'news': 60 * 30,
     'policy': 60 * 60 * 6,
@@ -114,6 +115,17 @@ CACHE_TTL_SECONDS = {
     'macro': 60 * 60 * 6,
     'earnings': 60 * 60 * 12,
     '_default': 60 * 60,
+}
+CACHE_MAX_AGE_DAYS = {
+    'submissions': 3,
+    'lineage': 100,
+    'sec_facts': 10,
+    'prices': 3,
+    'news': 3,
+    'policy': 3,
+    'macro': 3,
+    'earnings': 3,
+    '_default': 7,
 }
 
 MAX_WORKERS = 8  # concurrent fetches; SEC tolerates more than Yahoo
@@ -418,10 +430,10 @@ RETENTION = {
 
 # Built-in scheduler (`python cli.py scheduler`, used by the Docker setup).
 QUANT_TZ = (os.environ.get('QUANT_TZ') or 'America/New_York').strip()
-# 08:45 New York: after most pre-market earnings releases (≈06:00–08:00 ET)
-# and before the 09:30 open, which is when mid-term market orders fill.
-QUANT_MORNING_TIME = (os.environ.get('QUANT_MORNING_TIME') or '08:45').strip()
-QUANT_EVENING_TIME = (os.environ.get('QUANT_EVENING_TIME') or '18:30').strip()
+# 18:30 New York: after the 16:00 close and post-market data, so the report
+# carries the full trading day's prices, VIX, Treasury, and Form 4 filings.
+QUANT_MORNING_TIME = (os.environ.get('QUANT_MORNING_TIME') or '18:30').strip()
+QUANT_EVENING_TIME = (os.environ.get('QUANT_EVENING_TIME') or '23:00').strip()
 
 # Names you hold or are watching. They lead the daily brief and the weekend
 # digest, and are ingested even when they are not in QUANT_INDEX.

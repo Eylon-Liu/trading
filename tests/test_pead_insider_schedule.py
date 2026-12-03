@@ -142,9 +142,9 @@ def _utc(s):
     return datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
 
 
-def test_morning_default_is_before_the_open_and_after_premarket_reports():
+def test_morning_default_is_after_the_close():
     hh, mm = (int(x) for x in config.QUANT_MORNING_TIME.split(':'))
-    assert (8, 0) <= (hh, mm) < (9, 30), 'between pre-market releases and the open'
+    assert (16, 0) <= (hh, mm) <= (19, 0), 'after the 16:00 close'
     assert config.QUANT_TZ == 'America/New_York' or 'QUANT_TZ' in __import__('os').environ
 
 

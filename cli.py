@@ -1041,10 +1041,10 @@ def _daily_sources(kind: str, mode: str) -> list[str] | None:
     return ['prices', 'news', 'policy', 'macro', 'earnings', 'filings']
 
 
-# Morning runs every day (the calendar picks brief vs. digest); the evening
-# preparation run only on weekdays.
+# The daily email runs at 17:00 ET (after the close) in full mode; a backup
+# run at 23:00 re-ingests and snapshots without emailing.
 SCHEDULE = (
-    ('morning', 'QUANT_MORNING_TIME', tuple(range(7)), ('daily', '--mode', 'quick')),
+    ('morning', 'QUANT_MORNING_TIME', tuple(range(7)), ('daily', '--mode', 'full')),
     ('evening', 'QUANT_EVENING_TIME', tuple(range(5)),
      ('daily', '--mode', 'full', '--no-email', '--backup')),
 )

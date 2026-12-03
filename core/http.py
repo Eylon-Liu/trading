@@ -117,25 +117,29 @@ def _cache_write(path: Path, payload: bytes) -> None:
         log.debug('cache write failed for %s: %s', path, exc)
 
 
-def sweep_cache(max_age_days: int = 30) -> dict[str, int]:
+def sweep_cache(max_age_days: int | None = None) -> dict[str, int]:
     """
-    Keep the cache bounded: delete entries not refreshed for `max_age_days`
-    (every TTL is far shorter, so these are only ever a last-resort fallback
-    for a source that has been down that long) and compress any entry
-    written before compression existed. Returns counts and bytes freed.
+    Keep the cache bounded. Each category uses its own retention from
+    CACHE_MAX_AGE_DAYS; pass `max_age_days` to override every category
+    with a single limit. Also compress any uncompressed entry.
     """
     out = {'removed': 0, 'compressed': 0, 'bytes_freed': 0}
     root = config.CACHE_DIR
     if not root.exists():
         return out
-    cutoff = time.time() - max_age_days * 86400
+    now = time.time()
     for path in list(root.rglob('*.cache')) + list(root.rglob('*.tmp')):
         try:
             st = path.stat()
-            # A .tmp is a write in progress — possibly another process's —
-            # unless it has been sitting there for an hour.
-            if path.suffix == '.tmp' and time.time() - st.st_mtime < 3600:
+            if path.suffix == '.tmp' and now - st.st_mtime < 3600:
                 continue
+            if max_age_days is not None:
+                max_days = max_age_days
+            else:
+                category = path.parent.name if path.parent != root else '_default'
+                max_days = config.CACHE_MAX_AGE_DAYS.get(
+                    category, config.CACHE_MAX_AGE_DAYS.get('_default', 30))
+            cutoff = now - max_days * 86400
             if st.st_mtime < cutoff or path.suffix == '.tmp':
                 path.unlink()
                 out['removed'] += 1
@@ -149,12 +153,16 @@ def sweep_cache(max_age_days: int = 30) -> dict[str, int]:
             if len(packed) < st.st_size:
                 tmp = path.with_suffix('.tmp')
                 tmp.write_bytes(packed)
-                os.utime(tmp, (st.st_atime, st.st_mtime))    # age is unchanged
+                os.utime(tmp, (st.st_atime, st.st_mtime))
                 tmp.replace(path)
                 out['compressed'] += 1
                 out['bytes_freed'] += st.st_size - len(packed)
         except OSError as exc:
             log.debug('cache sweep skipped %s: %s', path, exc)
+    # Remove empty category directories.
+    for d in root.iterdir():
+        if d.is_dir() and not any(d.iterdir()):
+            d.rmdir()
     return out
 
 

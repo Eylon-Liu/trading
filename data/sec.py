@@ -147,8 +147,8 @@ def cik_lineage(ticker: str) -> list[str]:
         ciks.append(primary)
 
     atom = http.fetch_text(
-        'https://www.sec.gov/cgi-bin/browse-edgar', category='submissions',
-        ttl=60 * 60 * 24 * 7,
+        'https://www.sec.gov/cgi-bin/browse-edgar', category='lineage',
+        ttl=60 * 60 * 24 * 90,
         params={'action': 'getcompany', 'CIK': key, 'type': '10-K',
                 'dateb': '', 'owner': 'include', 'count': '1', 'output': 'atom'},
     )
