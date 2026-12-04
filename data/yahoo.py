@@ -178,8 +178,15 @@ def _drop_unfinished_bar(df: pd.DataFrame, meta: dict) -> pd.DataFrame:
 
 
 def _fetch_chart(ticker: str, period: str = '10y',
-                 ttl: int | None = None) -> pd.DataFrame:
-    """Primary path: the chart endpoint, with a yfinance fallback."""
+                 ttl: int | None = None,
+                 target: date | None = None) -> pd.DataFrame:
+    """Primary path: the chart endpoint, with a yfinance fallback.
+
+    When *target* is given the chart response must include that date's bar;
+    a response that covers earlier dates but is missing *target* (Yahoo
+    sometimes returns today's bar with null OHLC values after the close)
+    falls through to the yfinance fallback instead of returning stale data.
+    """
     payload = http.fetch_json(
         CHART_URL.format(ticker=ticker), category='prices',
         params={'range': period, 'interval': '1d', 'events': 'div,split'},
@@ -187,9 +194,12 @@ def _fetch_chart(ticker: str, period: str = '10y',
     )
     df = _parse_chart(payload, ticker) if payload else pd.DataFrame()
     if not df.empty:
-        return df
-
-    log.debug('chart API empty for %s, trying yfinance', ticker)
+        if target is None or df['date'].iloc[-1].date() >= target:
+            return df
+        log.debug('chart API for %s missing target %s (latest %s), '
+                  'trying yfinance', ticker, target, df['date'].iloc[-1].date())
+    else:
+        log.debug('chart API empty for %s, trying yfinance', ticker)
     try:
         import yfinance as yf
         hist = yf.Ticker(ticker).history(period=period, auto_adjust=False)
@@ -386,7 +396,8 @@ def update_prices(tickers: list[str], period: str = '10y',
     written = 0
     rebase: dict[str, pd.DataFrame] = {}
     with ThreadPoolExecutor(max_workers=config.MAX_WORKERS) as pool:
-        futures = {pool.submit(_fetch_chart, t, p, ttl): t for t, p in jobs}
+        futures = {pool.submit(_fetch_chart, t, p, ttl, target): t
+                   for t, p in jobs}
         for fut in as_completed(futures):
             t = futures[fut]
             try:
@@ -415,7 +426,7 @@ def update_prices(tickers: list[str], period: str = '10y',
     for t, recent in sorted(rebase.items()):
         full_period = _period_covering(have[t][0], period)
         try:
-            full = completed(_fetch_chart(t, full_period, ttl=0))
+            full = completed(_fetch_chart(t, full_period, ttl=0, target=target))
         except Exception as exc:                  # noqa: BLE001
             full = pd.DataFrame()
             log.warning('full refetch failed for %s: %s', t, exc)

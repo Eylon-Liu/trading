@@ -108,7 +108,7 @@ def fake_provider(monkeypatch):
     responses: dict = {}
     calls: list = []
 
-    def fetch(ticker, period='10y', ttl=None):
+    def fetch(ticker, period='10y', ttl=None, target=None):
         calls.append((ticker, period))
         return responses.get((ticker, period), pd.DataFrame()).copy()
 
