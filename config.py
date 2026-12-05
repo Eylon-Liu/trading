@@ -225,6 +225,10 @@ MIN_MARKET_CAP = 300_000_000     # USD
 MIN_DOLLAR_ADV = 1_000_000       # USD, 20-day average
 MIN_PRICE = 3.0                  # USD, avoids sub-penny microstructure
 ADV_WINDOW = 20
+# A name with no bar in this many sessions up to the screen date has stopped
+# trading (acquired, delisted, halted); forward-filled, its last close would
+# keep being scored as if current.
+PRICE_STALE_SESSIONS = 3
 
 
 # ─────────────────────────────────────────────

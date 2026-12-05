@@ -127,6 +127,14 @@ def _parse_chart(payload: dict, ticker: str) -> pd.DataFrame:
     stamps = result.get('timestamp') or []
     if not stamps:
         return pd.DataFrame()
+    granularity = (result.get('meta') or {}).get('dataGranularity')
+    if granularity and granularity != '1d':
+        # range=max is answered with monthly bars even when interval=1d is
+        # asked for. Stored as daily they put a month's range and volume on
+        # the 1st — 110,000 such rows had to be removed in December 2026.
+        log.warning('%s: chart returned %s bars, not daily — discarded',
+                    ticker, granularity)
+        return pd.DataFrame()
 
     quote = (result.get('indicators', {}).get('quote') or [{}])[0]
     adj = (result.get('indicators', {}).get('adjclose') or [{}])
@@ -171,40 +179,111 @@ def _drop_unfinished_bar(df: pd.DataFrame, meta: dict) -> pd.DataFrame:
     last_day = df['date'].iloc[-1].date()
     if not MC.is_trading_day(last_day):
         return df
-    close = pd.Timestamp(MC.session_close(last_day)).tz_convert('UTC')
-    if traded < close - pd.Timedelta(minutes=1):
+    if traded < _session_end(meta, last_day) - pd.Timedelta(minutes=1):
         return df.iloc[:-1]
     return df
 
 
+def _session_end(meta: dict, day: date) -> pd.Timestamp:
+    """
+    When `day`'s regular session ends for this instrument, in UTC.
+
+    Not every symbol keeps stock hours: ^TNX stops at 15:00 New York time, so
+    measured against the 16:00 equity close its finished bar looked live and
+    was dropped every day, leaving the 10-year yield a session behind.
+    """
+    regular = (meta.get('currentTradingPeriod') or {}).get('regular') or {}
+    try:
+        end = pd.Timestamp(int(regular['end']), unit='s', tz='UTC')
+    except (KeyError, TypeError, ValueError):
+        end = None
+    if end is not None and end.tz_convert(MC.ET).date() == day:
+        return end
+    return pd.Timestamp(MC.session_close(day)).tz_convert('UTC')
+
+
+def _chart(ticker: str, params: dict, ttl: int | None) -> pd.DataFrame:
+    payload = http.fetch_json(CHART_URL.format(ticker=ticker), category='prices',
+                              params=params, ttl=ttl)
+    return _parse_chart(payload, ticker) if payload else pd.DataFrame()
+
+
+def _reaches(df: pd.DataFrame, target: date) -> bool:
+    return not df.empty and df['date'].iloc[-1].date() >= target
+
+
+def _daily_params(period: str, start: date | None) -> dict:
+    """
+    Chart query for daily bars.
+
+    `range=max` comes back monthly whatever interval is requested, so a full
+    history is asked for by start date, which Yahoo serves daily.
+    """
+    base = {'interval': '1d', 'events': 'div,split'}
+    if start is None and period != 'max':
+        return {'range': period, **base}
+    first = 0 if start is None else int(pd.Timestamp(start - timedelta(days=7)).timestamp())
+    tomorrow = pd.Timestamp(_today_et() + timedelta(days=1)).timestamp()
+    return {'period1': first, 'period2': int(tomorrow), **base}
+
+
 def _fetch_chart(ticker: str, period: str = '10y',
                  ttl: int | None = None,
-                 target: date | None = None) -> pd.DataFrame:
-    """Primary path: the chart endpoint, with a yfinance fallback.
-
-    When *target* is given the chart response must include that date's bar;
-    a response that covers earlier dates but is missing *target* (Yahoo
-    sometimes returns today's bar with null OHLC values after the close)
-    falls through to the yfinance fallback instead of returning stale data.
+                 target: date | None = None,
+                 start: date | None = None) -> pd.DataFrame:
     """
-    payload = http.fetch_json(
-        CHART_URL.format(ticker=ticker), category='prices',
-        params={'range': period, 'interval': '1d', 'events': 'div,split'},
-        ttl=ttl,
-    )
-    df = _parse_chart(payload, ticker) if payload else pd.DataFrame()
-    if not df.empty:
-        if target is None or df['date'].iloc[-1].date() >= target:
+    Primary path: the chart endpoint, with a yfinance fallback.
+
+    `start` asks for every daily bar from that date on (`period` then only
+    names the yfinance fallback's range).
+
+    With `target`, the result should include that session's bar. Some hours
+    after the close Yahoo blanks the newest bar of every multi-day range (the
+    timestamp stays, OHLC turns null) while the one-day range still carries
+    it complete — on 2026-12-04 NVDA, GS, HD and QCOM sat two sessions behind
+    because of it. So a missing target is first taken from the one-day range,
+    then from yfinance; when neither has it, the valid bars that did arrive
+    are still returned rather than discarded.
+    """
+    df = _chart(ticker, _daily_params(period, start), ttl)
+    if target is None:
+        return df if not df.empty else _yfinance_history(ticker, period)
+    if _reaches(df, target):
+        return df
+
+    last = _chart(ticker, {'range': '1d', 'interval': '1d'}, ttl)
+    last = last[last['date'].dt.date == target] if not last.empty else last
+    if not last.empty:
+        df = (pd.concat([df, last], ignore_index=True)
+              .drop_duplicates(subset=['date'], keep='last')
+              .sort_values('date').reset_index(drop=True))
+        if _reaches(df, target):
             return df
-        log.debug('chart API for %s missing target %s (latest %s), '
-                  'trying yfinance', ticker, target, df['date'].iloc[-1].date())
-    else:
-        log.debug('chart API empty for %s, trying yfinance', ticker)
+
+    log.debug('chart API for %s has no %s bar, trying yfinance', ticker, target)
+    alt = _yfinance_history(ticker, period)
+    if not alt.empty and (df.empty or alt['date'].iloc[-1] > df['date'].iloc[-1]):
+        return alt
+    return df
+
+
+def _yfinance_history(ticker: str, period: str) -> pd.DataFrame:
+    """
+    Fallback daily history, held to the chart path's rules.
+
+    It used to skip them. For a delisted name Yahoo keeps serving one bar
+    rebuilt from the stale quote and stamped with the current morning's
+    time: the chart path drops it as unfinished, yfinance passed it through,
+    and AES — acquired, last session 2026-12-01 — was "priced" on Dec 3 and
+    Dec 4 and stayed in the screens.
+    """
     try:
         import yfinance as yf
-        hist = yf.Ticker(ticker).history(period=period, auto_adjust=False)
+        tk = yf.Ticker(ticker)
+        hist = tk.history(period=period, auto_adjust=False)
         if hist is None or hist.empty:
             return pd.DataFrame()
+        meta = getattr(tk, 'history_metadata', None) or {}
         hist = hist.reset_index()
         out = pd.DataFrame({
             'ticker': ticker,
@@ -214,10 +293,15 @@ def _fetch_chart(ticker: str, period: str = '10y',
             'adj_close': hist.get('Adj Close', hist.get('Close')),
             'volume': hist.get('Volume'),
         })
-        return out.dropna(subset=['close'])
+        out = out.dropna(subset=['close']).sort_values('date').reset_index(drop=True)
     except Exception as exc:                      # noqa: BLE001 - provider is flaky by nature
         log.debug('yfinance fallback failed for %s: %s', ticker, exc)
         return pd.DataFrame()
+    if len(out) > 3 and out['date'].diff().dt.days.median() > 5:
+        log.warning('%s: yfinance returned bars %s days apart, not daily — discarded',
+                    ticker, out['date'].diff().dt.days.median())
+        return pd.DataFrame()
+    return _drop_unfinished_bar(out, meta)
 
 
 def _existing_ranges(tickers: list[str]) -> dict[str, tuple[date, date]]:
@@ -251,6 +335,23 @@ def _today_et() -> date:
     return datetime.now(MC.ET).date()
 
 
+def _relisted(df: pd.DataFrame, last_stored: date) -> bool:
+    """
+    The provider's history starts long after the stored one ends.
+
+    Every fetch is sized to reach back past the newest stored bar (see
+    `_RANGES`), and a halted stock still has its pre-halt bars. A response
+    that begins weeks after the stored history means the symbol now names a
+    different listing: CSRA, bought out in April 2018, had a 2026 bar of an
+    unrelated $25 security appended to it.
+    """
+    first = df['date'].iloc[0].date()
+    return (first - last_stored).days > RELIST_GAP_DAYS
+
+
+RELIST_GAP_DAYS = 30
+
+
 def _period_for(last: date | None, full_period: str,
                 target: date | None = None) -> str | None:
     """
@@ -272,17 +373,6 @@ def _period_for(last: date | None, full_period: str,
         if gap <= days:
             return period
     return full_period
-
-
-def _period_covering(first: date | None, full_period: str) -> str:
-    """A range long enough to rewrite everything stored from `first` on."""
-    if first is None:
-        return full_period
-    span = (_today_et() - first).days
-    for days, period in _RANGES:
-        if span <= days and period in ('1y', '2y', '5y', '10y'):
-            return period
-    return 'max'
 
 
 # Tolerances for deciding the provider has re-based its history. A split
@@ -408,6 +498,13 @@ def update_prices(tickers: list[str], period: str = '10y',
                 continue
             if df.empty:
                 continue
+            if t in have and _relisted(df, have[t][1]):
+                log.warning('prices: %s history ends %s but the provider\'s starts %s '
+                            '— a different listing under the same symbol; not appended',
+                            t, have[t][1], df['date'].iloc[0].date())
+                db.record_ingest('prices', t, error='provider history starts after the '
+                                 'stored one ends — symbol reused; not appended')
+                continue
             if t in have and not force:
                 stored = _stored_bars(t, df['date'].min().date())
                 if _basis_changed(df, stored):
@@ -424,15 +521,17 @@ def update_prices(tickers: list[str], period: str = '10y',
                  'dividend or correction) — refetching full history: %s',
                  len(rebase), ', '.join(sorted(rebase)))
     for t, recent in sorted(rebase.items()):
-        full_period = _period_covering(have[t][0], period)
         try:
-            full = completed(_fetch_chart(t, full_period, ttl=0, target=target))
+            full = completed(_fetch_chart(t, 'max', ttl=0, target=target,
+                                          start=have[t][0]))
         except Exception as exc:                  # noqa: BLE001
             full = pd.DataFrame()
             log.warning('full refetch failed for %s: %s', t, exc)
         # The refetch must agree with the fresh incremental bars; anything
         # else (an empty response, a stale cached payload) is not written.
         if full.empty or _basis_changed(full, recent):
+            log.warning('prices: %s history re-based by the provider but the '
+                        'full refetch did not match — kept stored bars', t)
             db.record_ingest('prices', t,
                              error='history re-based by provider; full '
                                    'refetch failed — kept stored bars')
@@ -483,6 +582,10 @@ def _validate_bars(rows: list[dict], ticker: str) -> list[dict]:
         if c <= 0:
             log.debug('%s %s: non-positive close %.4f — bar dropped',
                       ticker, r.get('date'), c)
+            continue
+        if not MC.is_trading_day(r['date']):
+            log.debug('%s %s: no session that day — bar dropped',
+                      ticker, r.get('date'))
             continue
         clean.append(r)
     dropped = len(rows) - len(clean)

@@ -27,6 +27,7 @@ import pandas as pd
 
 import config
 from core import db, http
+from core import market_calendar as MC
 
 log = logging.getLogger(__name__)
 
@@ -172,7 +173,9 @@ def _value_at(s: pd.Series, when: pd.Timestamp) -> float:
 def _yahoo_latest(yahoo_ticker: str, as_of: date) -> tuple[date, float] | None:
     """Most recent close for a Yahoo ticker up to `as_of`."""
     from data import yahoo
-    df = yahoo._fetch_chart(yahoo_ticker, period='5d', ttl=3600)
+    session =as_of if MC.is_trading_day(as_of) else MC.previous_trading_day(as_of)
+    target = min(session, MC.last_completed_session())
+    df = yahoo._fetch_chart(yahoo_ticker, period='5d', ttl=3600, target=target)
     if df.empty:
         return None
     df = df[df['date'].dt.date <= as_of].sort_values('date')

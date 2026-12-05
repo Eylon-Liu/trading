@@ -77,6 +77,148 @@ def test_closed_session_bar_is_kept():
     assert len(out) == 2
 
 
+def _et(d: date, hh: int, mm: int, ss: int = 0) -> int:
+    return int(datetime(d.year, d.month, d.day, hh, mm, ss, tzinfo=MC.ET).timestamp())
+
+
+def _meta(day: date, traded: tuple, ends: tuple | None = None) -> dict:
+    meta = {'regularMarketTime': _et(day, *traded)}
+    if ends:
+        meta['currentTradingPeriod'] = {'regular': {'end': _et(day, *ends)}}
+    return meta
+
+
+def test_a_finished_bar_of_a_symbol_that_closes_at_three_is_kept():
+    """^TNX stops at 15:00; judged by the 16:00 close its bar was always dropped."""
+    day = date(2026, 12, 4)
+    df = _bars([date(2026, 12, 3), day], [5.076, 5.022])
+    out = yahoo._drop_unfinished_bar(df, _meta(day, (14, 59), ends=(15, 0)))
+    assert list(out['date'].dt.date) == [date(2026, 12, 3), day]
+
+
+def test_an_equity_bar_before_its_own_close_is_still_dropped():
+    day = date(2026, 12, 4)
+    df = _bars([date(2026, 12, 3), day], [100, 101])
+    out = yahoo._drop_unfinished_bar(df, _meta(day, (14, 59), ends=(16, 0)))
+    assert list(out['date'].dt.date) == [date(2026, 12, 3)]
+
+
+def _chart_payload(days, closes, meta):
+    q = {'open': list(closes), 'close': list(closes), 'volume': [1e6] * len(closes),
+         'high': [None if c is None else c * 1.01 for c in closes],
+         'low': [None if c is None else c * 0.99 for c in closes]}
+    return {'chart': {'result': [{
+        'meta': meta, 'timestamp': [_et(d, 9, 30) for d in days],
+        'indicators': {'quote': [q], 'adjclose': [{'adjclose': list(closes)}]}}]}}
+
+
+def _serve(monkeypatch, by_range: dict):
+    monkeypatch.setattr(yahoo.http, 'fetch_json',
+                        lambda url, params=None, **kw: by_range.get(params['range']))
+
+
+def test_a_blanked_newest_bar_is_taken_from_the_one_day_range(monkeypatch):
+    """After the close Yahoo nulls the last bar of a 5d range; 1d still has it."""
+    prev, day = date(2026, 12, 3), date(2026, 12, 4)
+    closed = _meta(day, (16, 0, 1), ends=(16, 0))
+    _serve(monkeypatch, {
+        '5d': _chart_payload([prev, day], [150.57, None], closed),
+        '1d': _chart_payload([day], [138.81], closed)})
+    monkeypatch.setattr(yahoo, '_yfinance_history',
+                        lambda *a: pytest.fail('yfinance should not be needed'))
+    df = yahoo._fetch_chart('NVDA', '5d', ttl=0, target=day)
+    assert list(df['date'].dt.date) == [prev, day]
+    assert df['close'].iloc[-1] == pytest.approx(138.81)
+    assert df['close'].iloc[0] == pytest.approx(150.57)
+
+
+def test_a_full_history_is_requested_by_start_date_not_range_max():
+    """range=max comes back monthly; period1 comes back daily."""
+    p = yahoo._daily_params('max', date(2016, 12, 5))
+    assert 'range' not in p and p['interval'] == '1d'
+    assert p['period1'] <= pd.Timestamp('2016-12-05').timestamp()
+    assert 'range' not in yahoo._daily_params('max', None)
+    assert yahoo._daily_params('5d', None)['range'] == '5d'
+
+
+def test_monthly_bars_are_never_parsed_as_daily():
+    day = date(2026, 12, 1)
+    payload = _chart_payload([date(2026, 11, 1), day], [140.0, 150.0],
+                             {'regularMarketTime': _et(day, 16, 0),
+                              'dataGranularity': '1mo'})
+    assert yahoo._parse_chart(payload, 'NVDA').empty
+
+
+def test_a_bar_dated_on_a_day_without_a_session_is_refused():
+    rows = yahoo._to_rows(_bars([date(2026, 11, 1), date(2026, 11, 2)],
+                                [100.0, 101.0]), 'TEST')       # Sunday, Monday
+    assert [r['date'] for r in rows] == [date(2026, 11, 2)]
+
+
+def test_valid_bars_survive_when_no_source_has_the_target(monkeypatch):
+    """The fallback failing used to discard the good bars too — NVDA sat two days behind."""
+    prev, day = date(2026, 12, 3), date(2026, 12, 4)
+    closed = _meta(day, (16, 0, 1), ends=(16, 0))
+    _serve(monkeypatch, {
+        '5d': _chart_payload([prev, day], [150.57, None], closed),
+        '1d': _chart_payload([prev], [150.57], _meta(prev, (16, 0, 1)))})
+    monkeypatch.setattr(yahoo, '_yfinance_history', lambda *a: pd.DataFrame())
+    df = yahoo._fetch_chart('NVDA', '5d', ttl=0, target=day)
+    assert list(df['date'].dt.date) == [prev]
+
+
+def _fake_yfinance(monkeypatch, days, closes, meta):
+    import sys
+    import types
+
+    class Ticker:
+        def __init__(self, symbol):
+            self.history_metadata = {}
+
+        def history(self, period=None, auto_adjust=False):
+            self.history_metadata = meta
+            idx = pd.DatetimeIndex(pd.to_datetime(days)).tz_localize(MC.ET).rename('Date')
+            return pd.DataFrame({'Open': closes, 'High': closes, 'Low': closes,
+                                 'Close': closes, 'Adj Close': closes,
+                                 'Volume': [74_496_917] * len(closes)}, index=idx)
+
+    monkeypatch.setitem(sys.modules, 'yfinance', types.SimpleNamespace(Ticker=Ticker))
+
+
+def test_the_yfinance_fallback_drops_a_bar_its_own_metadata_calls_unfinished(monkeypatch):
+    """AES, delisted after Dec 1, kept getting a stale-quote bar stamped 09:33."""
+    day = date(2026, 12, 4)
+    _fake_yfinance(monkeypatch, [date(2026, 11, 30), day], [15.03, 15.04],
+                   _meta(day, (9, 33, 38), ends=(16, 0)))
+    df = yahoo._yfinance_history('AES', '5d')
+    assert list(df['date'].dt.date) == [date(2026, 11, 30)]
+
+
+def test_the_yfinance_fallback_refuses_monthly_bars(monkeypatch):
+    months = [date(2026, m, 1) for m in range(6, 12)]
+    _fake_yfinance(monkeypatch, months, [100.0] * len(months),
+                   _meta(date(2026, 12, 4), (16, 0, 1), ends=(16, 0)))
+    assert yahoo._yfinance_history('NVDA', 'max').empty
+
+
+def test_a_reused_symbol_is_not_appended_to_the_old_company(fresh_db, fake_provider):
+    """CSRA was bought out in 2018; a 2026 listing under the symbol was appended."""
+    responses, _calls = fake_provider
+    old = [date(2018, 4, 2), date(2018, 4, 3)]
+    fresh_db.upsert(fresh_db.prices, yahoo._to_rows(
+        _bars(old, [41.22, 41.23], ticker='CSRA'), 'CSRA'))
+    new = _sessions(MC.last_completed_session(), 3)
+    responses[('CSRA', yahoo._period_for(old[-1], '10y'))] = \
+        _bars(new, [25.07] * 3, ticker='CSRA')
+
+    yahoo.update_prices(['CSRA'])
+    px = fresh_db.read_sql('SELECT date FROM prices')
+    assert sorted(pd.to_datetime(px['date']).dt.date) == old
+    err = fresh_db.read_sql("SELECT last_error FROM ingest_log "
+                            "WHERE source='prices' AND key='CSRA'")
+    assert 'symbol reused' in err['last_error'].iloc[-1]
+
+
 # ── basis changes ────────────────────────────────────────────────
 
 def test_split_is_detected_as_a_basis_change():
@@ -108,7 +250,7 @@ def fake_provider(monkeypatch):
     responses: dict = {}
     calls: list = []
 
-    def fetch(ticker, period='10y', ttl=None, target=None):
+    def fetch(ticker, period='10y', ttl=None, target=None, start=None):
         calls.append((ticker, period))
         return responses.get((ticker, period), pd.DataFrame()).copy()
 

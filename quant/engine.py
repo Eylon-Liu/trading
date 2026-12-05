@@ -183,6 +183,64 @@ def score_universe(raw: pd.DataFrame, strategy: ST.Strategy,
 # FILTERS
 # ─────────────────────────────────────────────
 
+def _drop_unpriced(raw: pd.DataFrame, as_of: date,
+                   bt_ohlc: tuple | None = None) -> tuple[pd.DataFrame, str | None]:
+    """
+    Remove names whose prices stopped more than PRICE_STALE_SESSIONS ago.
+
+    Price factors forward-fill, so a stock that stopped trading keeps its last
+    close indefinitely: Bio-Techne's final bar was 2026-12-01 and it was still
+    ranked on 2026-12-04. A name with no stored prices at all is a coverage
+    gap, not a stopped listing, and is left to the factor coverage rules.
+    Returns (kept rows, warning or None).
+    """
+    from core import market_calendar as MC
+    if raw.empty:
+        return raw, None
+    ref = as_of if MC.is_trading_day(as_of) else MC.previous_trading_day(as_of)
+    ref = min(ref, MC.last_completed_session())
+    cutoff = ref
+    for _ in range(max(1, config.PRICE_STALE_SESSIONS) - 1):
+        cutoff = MC.previous_trading_day(cutoff)
+
+    tickers = list(raw.index)
+    if bt_ohlc is not None:
+        close = bt_ohlc[0]
+        cols = close.columns.intersection(tickers)
+        recent = close.loc[pd.Timestamp(cutoff):pd.Timestamp(as_of), cols]
+        priced = set(recent.columns[recent.notna().any()])
+        hist = close.loc[:pd.Timestamp(as_of), cols]
+        last = {t: hist[t].last_valid_index() for t in set(cols) - priced}
+    else:
+        ph = ','.join(f':t{i}' for i in range(len(tickers)))
+        params = {f't{i}': t for i, t in enumerate(tickers)}
+        have = db.read_sql(
+            f'SELECT ticker, MAX(date) AS last FROM prices WHERE ticker IN ({ph}) '
+            f'AND date <= :d GROUP BY ticker',
+            {**params, 'd': str(as_of)}, parse_dates=['last'])
+        last = dict(zip(have['ticker'], have['last']))
+        priced = {t for t, d in last.items() if d.date() >= cutoff}
+
+    stale = [t for t in tickers if t not in priced and last.get(t) is not None]
+    if not stale:
+        return raw, None
+    shown = ', '.join(f'{t} (last {pd.Timestamp(last[t]).date()})'
+                      for t in stale[:10])
+    more = f' and {len(stale) - 10} more' if len(stale) > 10 else ''
+    if len(stale) > 0.5 * (len(stale) + len(priced & set(tickers))):
+        # Most of the universe going quiet at once is a failed ingest, not a
+        # wave of delistings; dropping them would blank every screen.
+        note = (f'prices for {len(stale)} of {len(tickers)} names stop before '
+                f'{cutoff} — the price ingest looks broken; rankings use '
+                f'older closes: {shown}{more}')
+        log.warning('%s', note)
+        return raw, note
+    note = (f'{len(stale)} name(s) excluded — no price since {cutoff}: '
+            f'{shown}{more}')
+    log.warning('%s', note)
+    return raw.drop(index=stale), note
+
+
 def _apply_size_filters(raw: pd.DataFrame, spec: UniverseSpec) -> pd.DataFrame:
     """
     Apply the universe's size bounds against computed market caps.
@@ -511,6 +569,12 @@ def run(spec: UniverseSpec, strategy_key: str | ST.Strategy,
         return RunResult(str(uuid.uuid4()), as_of, strategy,
                          pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), universe,
                          sync_report)
+    raw, unpriced = _drop_unpriced(raw, as_of, _bt_ohlc)
+    data_notes = [unpriced] if unpriced else []
+    if raw.empty:
+        return RunResult(str(uuid.uuid4()), as_of, strategy,
+                         pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), universe,
+                         sync_report, data_notes)
 
     if strategy.is_meta:
         # Agreement between other strategies, scored on this same factor
@@ -519,6 +583,7 @@ def run(spec: UniverseSpec, strategy_key: str | ST.Strategy,
         from quant import consensus as CONS
         raw_eligible = raw
         scores, detail, warnings = CONS.score(raw, strategy, as_of)
+        warnings = data_notes + warnings
         if scores.empty:
             return RunResult(str(uuid.uuid4()), as_of, strategy,
                              pd.DataFrame(), pd.DataFrame(), pd.DataFrame(),
@@ -535,6 +600,7 @@ def run(spec: UniverseSpec, strategy_key: str | ST.Strategy,
 
         raw_eligible = raw.loc[eligible]
         scores, detail, warnings = score_universe(raw_eligible, strategy, as_of)
+        warnings = data_notes + warnings
         if scores.empty:
             return RunResult(str(uuid.uuid4()), as_of, strategy,
                              pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), universe,
