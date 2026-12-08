@@ -191,22 +191,32 @@ def _apply_size_filters(raw: pd.DataFrame, spec: UniverseSpec) -> pd.DataFrame:
     not knowing a company's size is not grounds for asserting it is too small.
     The Data tab reports how many names are in that position.
     """
-    if 'MARKET_CAP' not in raw.columns:
-        return raw
     if not (spec.min_market_cap or spec.max_market_cap):
         return raw
-
-    mcap = pd.to_numeric(raw['MARKET_CAP'], errors='coerce')
-    keep = pd.Series(True, index=raw.index)
-    if spec.min_market_cap:
-        keep &= mcap.isna() | (mcap >= spec.min_market_cap)
-    if spec.max_market_cap:
-        keep &= mcap.isna() | (mcap <= spec.max_market_cap)
-
+    keep = _cap_within(raw, spec.min_market_cap, spec.max_market_cap)
     dropped = int((~keep).sum())
     if dropped:
         log.info('size filters removed %d of %d names', dropped, len(raw))
     return raw[keep]
+
+
+def _cap_within(raw: pd.DataFrame, lo: float | None = None,
+                hi: float | None = None) -> pd.Series:
+    """
+    True where the market cap is inside [lo, hi]. An unknown cap passes:
+    not knowing a company's size is not grounds for asserting it is too
+    small. The one rule for the universe's size bounds and a strategy's
+    min_market_cap gate alike.
+    """
+    keep = pd.Series(True, index=raw.index)
+    if 'MARKET_CAP' not in raw:
+        return keep
+    mcap = pd.to_numeric(raw['MARKET_CAP'], errors='coerce')
+    if lo:
+        keep &= mcap.isna() | (mcap >= lo)
+    if hi:
+        keep &= mcap.isna() | (mcap <= hi)
+    return keep
 
 
 FILTER_KEYS = frozenset({'min_above_ma200', 'rsi_max', 'rsi_min', 'min_market_cap',
@@ -228,9 +238,8 @@ def apply_filters(raw: pd.DataFrame, strategy: ST.Strategy) -> pd.Index:
         keep &= raw['RSI_14'].fillna(50) <= f['rsi_max']
     if f.get('rsi_min') and 'RSI_14' in raw:
         keep &= raw['RSI_14'].fillna(50) >= f['rsi_min']
-    if f.get('min_market_cap') and 'MARKET_CAP' in raw:
-        mcap = pd.to_numeric(raw['MARKET_CAP'], errors='coerce')
-        keep &= mcap.isna() | (mcap >= f['min_market_cap'])
+    if f.get('min_market_cap'):
+        keep &= _cap_within(raw, lo=f['min_market_cap'])
     if f.get('require_earnings_reaction'):
         # Inside the drift window means a results 8-K in the last 63 days,
         # which is exactly when EARNINGS_REACTION exists.
@@ -453,6 +462,12 @@ def run(spec: UniverseSpec, strategy_key: str | ST.Strategy,
     strategy = ST.get(strategy_key)
     top_n = top_n or ST.HORIZONS[strategy.horizon]['default_holdings']
 
+    def empty(universe: list[str], warnings: list[str] | None = None
+              ) -> RunResult:
+        return RunResult(str(uuid.uuid4()), as_of, strategy, pd.DataFrame(),
+                         pd.DataFrame(), pd.DataFrame(), universe,
+                         sync_report, warnings or [])
+
     # ── phase 1: pull ────────────────────────────────────────────
     # Membership first: the universe cannot be resolved until it is current.
     sync_report = None
@@ -465,9 +480,7 @@ def run(spec: UniverseSpec, strategy_key: str | ST.Strategy,
     universe = spec.resolve(as_of)
     if not universe:
         log.warning('universe resolved to zero names for %s', spec.describe())
-        return RunResult(str(uuid.uuid4()), as_of, strategy,
-                         pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), [],
-                         sync_report)
+        return empty([])
 
     if sync and not is_historical:
         rest = SY.sync(universe, index=(spec.preset or None),
@@ -496,9 +509,7 @@ def run(spec: UniverseSpec, strategy_key: str | ST.Strategy,
                        _bt_insiders=_bt_insiders,
                        _bt_events=_bt_events)
     if raw.empty:
-        return RunResult(str(uuid.uuid4()), as_of, strategy,
-                         pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), universe,
-                         sync_report)
+        return empty(universe)
 
     # Size filters are applied here, not during universe resolution. At
     # resolve time the only market caps available are stored snapshots, which
@@ -508,9 +519,7 @@ def run(spec: UniverseSpec, strategy_key: str | ST.Strategy,
     raw = _apply_size_filters(raw, spec)
     if raw.empty:
         log.warning('size filters removed every name for %s', spec.describe())
-        return RunResult(str(uuid.uuid4()), as_of, strategy,
-                         pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), universe,
-                         sync_report)
+        return empty(universe)
 
     if strategy.is_meta:
         # Agreement between other strategies, scored on this same factor
@@ -520,25 +529,19 @@ def run(spec: UniverseSpec, strategy_key: str | ST.Strategy,
         raw_eligible = raw
         scores, detail, warnings = CONS.score(raw, strategy, as_of)
         if scores.empty:
-            return RunResult(str(uuid.uuid4()), as_of, strategy,
-                             pd.DataFrame(), pd.DataFrame(), pd.DataFrame(),
-                             universe, sync_report, warnings)
+            return empty(universe, warnings)
         scores = CONS.signals(scores, strategy)
     else:
         eligible = apply_filters(raw, strategy)
         if len(eligible) == 0:
             log.warning('all %d names filtered out by %s gates', len(raw), strategy.key)
-            return RunResult(str(uuid.uuid4()), as_of, strategy,
-                             pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), universe,
-                             sync_report)
+            return empty(universe)
         log.info('filters: %d/%d names eligible', len(eligible), len(raw))
 
         raw_eligible = raw.loc[eligible]
         scores, detail, warnings = score_universe(raw_eligible, strategy, as_of)
         if scores.empty:
-            return RunResult(str(uuid.uuid4()), as_of, strategy,
-                             pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), universe,
-                             sync_report, warnings)
+            return empty(universe, warnings)
 
         scores = generate_signals(scores, raw_eligible, strategy.horizon,
                                   invert=strategy.invert)

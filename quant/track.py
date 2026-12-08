@@ -35,10 +35,11 @@ import pandas as pd
 
 import config
 from core import db
+from quant import common as C
 
 log = logging.getLogger(__name__)
 
-HORIZONS = {'1W': 5, '1M': 21, '3M': 63}
+HORIZONS = {h: config.TRADING_DAYS[h] for h in ('1W', '1M', '3M')}
 
 
 def _runs(since: date, spec_json: str | None) -> pd.DataFrame:
@@ -86,9 +87,7 @@ def cohort_returns(as_of: date | None = None, lookback_days: int = 400,
                              end=as_of, field='adj_close')
     if px.empty or config.BENCHMARK_TICKER not in px.columns:
         return pd.DataFrame()
-    px = px.ffill()
     sessions = px.index
-    bench = px[config.BENCHMARK_TICKER]
 
     by_run = {rid: g for rid, g in scores.groupby('run_id')}
     rows = []
@@ -96,31 +95,29 @@ def cohort_returns(as_of: date | None = None, lookback_days: int = 400,
         g = by_run.get(run['run_id'])
         if g is None or g.empty:
             continue
-        # Entry: first close strictly after the run date.
-        p_in = int(sessions.searchsorted(run['as_of'], side='right'))
-        if p_in >= len(sessions):
+        # The signal session is the last one at or before the run date;
+        # entry is config.EXECUTION_LAG sessions later, as in the backtest.
+        signal = int(sessions.searchsorted(run['as_of'], side='right')) - 1
+        if signal < 0:
             continue
         top = g.sort_values('rank').head(top_n)['ticker']
         top = [t for t in top if t in px.columns]
         for label, h in horizons.items():
-            p_out = p_in + h
-            if p_out >= len(sessions):
+            fwd = C.forward_returns(px, signal, h)
+            if fwd is None:
                 continue
-            entry, exit_ = px.iloc[p_in], px.iloc[p_out]
-            fwd = (exit_ / entry - 1.0).replace([np.inf, -np.inf], np.nan)
             picks = fwd.reindex(top).dropna()
-            if picks.empty:
+            b = fwd.get(config.BENCHMARK_TICKER, np.nan)
+            if picks.empty or not np.isfinite(b):
                 continue
-            b = float(bench.iloc[p_out] / bench.iloc[p_in] - 1.0)
-            pair = pd.concat([g.set_index('ticker')['composite'], fwd], axis=1).dropna()
-            ic = (float(pair.iloc[:, 0].corr(pair.iloc[:, 1], method='spearman'))
-                  if len(pair) >= 8 else np.nan)
+            p_in = signal + config.EXECUTION_LAG
+            ic = C.rank_ic(g.set_index('ticker')['composite'], fwd)
             rows.append({'strategy': run['strategy'], 'run_date': run['as_of'].date(),
                          'horizon': label, 'sessions': h, 'n_picks': len(picks),
                          'pick_return': float(picks.mean()), 'benchmark': b,
                          'excess': float(picks.mean()) - b, 'ic': ic,
                          'entry_date': sessions[p_in].date(),
-                         'exit_date': sessions[p_out].date()})
+                         'exit_date': sessions[p_in + h].date()})
     return pd.DataFrame(rows)
 
 
@@ -144,7 +141,8 @@ def summary(cohorts: pd.DataFrame | None = None, **kw) -> pd.DataFrame:
     out = []
     for (strat, horizon), g in df.groupby(['strategy', 'horizon']):
         span = (pd.to_datetime(g['run_date']).max()
-                - pd.to_datetime(g['run_date']).min()).days * 252 / 365
+                - pd.to_datetime(g['run_date']).min()).days \
+            * config.TRADING_DAYS['1Y'] / 365
         h = int(g['sessions'].iloc[0])
         label, avoid = info(strat)
         # An avoid list works when its names *lag*: count those cohorts as

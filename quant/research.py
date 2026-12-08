@@ -7,7 +7,9 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 
+import config
 from data import yahoo
+from quant import common as C
 
 
 def forward_returns(tickers: list[str], as_of: date, horizon_months: int
@@ -15,28 +17,31 @@ def forward_returns(tickers: list[str], as_of: date, horizon_months: int
     """
     Total return over the next `horizon_months`, for IC work.
 
-    Measured from the last close at or before `as_of` — the moment the score
-    was computed — to the last close inside the horizon.
+    Same convention as the backtest and the live track record
+    (common.forward_returns): the signal is the last session at or before
+    `as_of`, the position is entered config.EXECUTION_LAG sessions later and
+    held `horizon_months` × 21 sessions. Empty until that has elapsed.
 
     The start used to be the first bar of a window opened seven days *before*
     `as_of`, so up to a week of returns that had already happened when the
-    score was computed counted as "forward". Every momentum and trend factor
-    is built from exactly those returns, which inflated their IC and made
-    the decay curve start from a number no strategy could have earned.
+    score was computed counted as "forward". It then became the signal-day
+    close itself — trading on a close the instant it prints, which the
+    backtest does not allow. Every momentum and trend factor is built from
+    exactly those returns, which inflated their IC.
     """
     as_of = pd.to_datetime(as_of).date()
-    end = as_of + timedelta(days=int(horizon_months * 30.44))
+    horizon = C.months_to_sessions(horizon_months)
+    # Calendar padding comfortably wider than the sessions needed.
+    end = as_of + timedelta(days=int((horizon + config.EXECUTION_LAG) * 1.6) + 10)
     px = yahoo.price_history(tickers, start=as_of - timedelta(days=10),
                              end=end, field='adj_close')
     if px.empty:
         return pd.Series(dtype=float)
-    px = px.ffill()
-    before = px.loc[:pd.Timestamp(as_of)]
-    after = px.loc[pd.Timestamp(as_of) + pd.Timedelta(days=1):]
-    if before.empty or after.empty:
+    signal = int(px.index.searchsorted(pd.Timestamp(as_of), side='right')) - 1
+    if signal < 0:
         return pd.Series(dtype=float)
-    return (after.iloc[-1] / before.iloc[-1] - 1.0).replace(
-        [np.inf, -np.inf], np.nan)
+    fwd = C.forward_returns(px, signal, horizon)
+    return pd.Series(dtype=float) if fwd is None else fwd
 
 
 def compare_runs(run_id_a: str, run_id_b: str) -> pd.DataFrame:

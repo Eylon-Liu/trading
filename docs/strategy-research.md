@@ -48,6 +48,10 @@ found and fixed during this work.)
    with SPY over the same window. Many overlapping samples, so it shows the
    average outcome of "buy the list on a random month" — but it ignores
    costs and compounding.
+   *Note (Dec 2026):* the cohort numbers below were measured from the
+   ranking-day close itself. The panel now enters one session later, the
+   same as the walk-forward and the live track record
+   (`quant/common.py`); rebuild the panel to refresh them.
 2. *Walk-forward.* One portfolio carried through the whole period:
    rebalanced on calendar half-year or quarter ends, filled at the next
    day's close, 15 basis points per trade each way, marked to market daily.

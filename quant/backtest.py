@@ -39,6 +39,7 @@ import config
 from data import sec, yahoo
 from data.universe import UniverseSpec
 from quant import availability as AV
+from quant import common as C
 from quant import engine as EN
 from quant import factorcache
 from quant import strategies as ST
@@ -47,9 +48,6 @@ from quant.factors import INSIDER_HISTORY_DAYS, PRICE_LOOKBACK_DAYS
 from quant.fundamentals import adjust_shares_for_splits
 
 log = logging.getLogger(__name__)
-
-REBALANCE_FREQ = {'M': 'ME', 'Q': 'QE', 'SA': '2QE', 'A': 'YE'}
-
 
 class DegradedBacktest(RuntimeError):
     """
@@ -115,30 +113,6 @@ class BacktestResult:
 # SHARED: SESSIONS, PRE-LOADING, SCORING
 # ─────────────────────────────────────────────
 
-def rebalance_positions(sessions: pd.DatetimeIndex, rebalance: str) -> list[int]:
-    """
-    Index positions of the rebalance sessions: the first session, then the
-    last session of each period (month, quarter, half-year, year) after it.
-
-    Calendar period-ends were used before. When one fell on a weekend the
-    period ended at Friday's close and the next began at Monday's, so the
-    return between them belonged to neither period and silently vanished.
-    """
-    if len(sessions) == 0:
-        return []
-    s = pd.Series(range(len(sessions)), index=sessions)
-    if rebalance == 'Q':
-        key = sessions.year * 10 + sessions.quarter
-    elif rebalance == 'SA':
-        key = sessions.year * 10 + (sessions.month > 6).astype(int)
-    elif rebalance == 'A':
-        key = sessions.year
-    else:
-        key = sessions.year * 100 + sessions.month
-    last = s.groupby(np.asarray(key)).max().tolist()
-    return sorted({0, *[p for p in last if p > 0]})
-
-
 @dataclass
 class _Preload:
     tickers: list[str]
@@ -149,13 +123,28 @@ class _Preload:
     insiders: pd.DataFrame
     events: pd.DataFrame
 
+    def factor_inputs(self, d0: date, prev_d0: date | None
+                      ) -> tuple[pd.DataFrame | None, set[str] | None]:
+        """
+        The facts filed by `d0`, and the tickers with a filing since
+        `prev_d0` (None on the first date: everything is new). The scoring
+        path recomputes fundamentals only for those.
+        """
+        facts = self.facts
+        if facts.empty:
+            return None, None
+        facts_d0 = facts[facts['filed'] <= pd.Timestamp(d0)]
+        if prev_d0 is None:
+            return facts_d0, None
+        new = facts_d0[facts_d0['filed'] > pd.Timestamp(prev_d0)]
+        return facts_d0, set(new['ticker'].unique())
 
-def _preload(spec: UniverseSpec, start: date, end: date,
-             rebalance: str = 'M') -> _Preload:
+
+def _preload(spec: UniverseSpec, start: date, end: date) -> _Preload:
     """Everything the scoring path needs, read once for the whole window."""
-    tickers: set[str] = set(spec.resolve(start))
-    for ts in pd.date_range(start, end, freq=REBALANCE_FREQ.get(rebalance, 'ME')):
-        tickers.update(spec.resolve(ts.date()))
+    tickers: set[str] = set()
+    for d in C.membership_dates(start, end):
+        tickers.update(spec.resolve(d))
     names = sorted(tickers)
     facts = sec.facts_asof(names, end) if names else pd.DataFrame()
     splits = yahoo.split_factors(names) if names else pd.DataFrame()
@@ -189,14 +178,7 @@ class _Scorer:
         self.prev_d0: date | None = None
 
     def run(self, d0: date, top_n: int, plan_params=None):
-        facts = self.pre.facts
-        facts_d0 = facts[facts['filed'] <= pd.Timestamp(d0)] if not facts.empty \
-            else None
-        changed = None
-        if self.prev_d0 is not None and not facts.empty:
-            new = facts[(facts['filed'] > pd.Timestamp(self.prev_d0))
-                        & (facts['filed'] <= pd.Timestamp(d0))]
-            changed = set(new['ticker'].unique())
+        facts_d0, changed = self.pre.factor_inputs(d0, self.prev_d0)
         result = EN.run(self.spec, self.key, as_of=d0, top_n=top_n,
                         persist=False, plan_params=plan_params,
                         _bt_facts=facts_d0,
@@ -221,6 +203,22 @@ def _risk_free(start: date, end: date) -> float:
     except Exception as exc:                       # noqa: BLE001
         log.debug('risk-free lookup failed (%s) — using config rate', exc)
         return config.RISK_FREE_RATE
+
+
+def _require_long_only(strategy: ST.Strategy) -> None:
+    if strategy.invert:
+        raise ValueError(f'{strategy.name} is an avoid list (rank 1 is the worst '
+                         f'name); a long-only backtest of it is meaningless. Its '
+                         f'live track record grades it the right way round.')
+
+
+def _check_degraded(result, strategy: ST.Strategy, d0: date,
+                    strict: bool) -> None:
+    if strict and result.degraded:
+        raise DegradedBacktest(
+            f'{strategy.key} cannot be honestly backtested at {d0}: '
+            + '; '.join(result.warnings)
+            + '  (pass strict=False to measure the degraded variant anyway)')
 
 
 # ─────────────────────────────────────────────
@@ -260,12 +258,12 @@ def run_backtest(spec: UniverseSpec, strategy_key: str | ST.Strategy,
                  weighting: str = 'equal',
                  cost_bps: float | None = None,
                  strict: bool = True,
-                 execution_lag: int = 1) -> BacktestResult:
+                 execution_lag: int | None = None) -> BacktestResult:
     """
     Walk forward, re-scoring at each rebalance with only the data of that date.
 
     The signal is computed after the close of a rebalance session; trades fill
-    at the close `execution_lag` sessions later (default 1). Filling at the
+    at the close `execution_lag` sessions later (config.EXECUTION_LAG). Filling at the
     very close the signal was computed from assumes you could see that close
     and trade on it in the same instant — and lets a filing published after
     the bell on the signal day count as tradeable that day.
@@ -279,9 +277,7 @@ def run_backtest(spec: UniverseSpec, strategy_key: str | ST.Strategy,
     that comes back is then not the strategy you configured.
     """
     strategy = ST.get(strategy_key)
-    if strategy.invert:
-        raise ValueError(f'{strategy.name} is an avoid list; a long-only '
-                         f'backtest of it is meaningless.')
+    _require_long_only(strategy)
     start = pd.to_datetime(start).date()
     end = pd.to_datetime(end or date.today()).date()
     meta_notes: list[str] = []
@@ -297,21 +293,21 @@ def run_backtest(spec: UniverseSpec, strategy_key: str | ST.Strategy,
         strategy_key = strategy
     rebalance = rebalance or ST.HORIZONS[strategy.horizon]['rebalance']
     n_holdings = n_holdings or ST.HORIZONS[strategy.horizon]['default_holdings']
-    cost_bps = config.TRANSACTION_COST_BPS if cost_bps is None else cost_bps
     # Charged on every unit of weight traded, buys and sells alike.
-    one_way = (cost_bps + config.SLIPPAGE_BPS) / 10_000.0
-    lag = max(0, int(execution_lag))
+    one_way = C.one_way_cost(cost_bps)
+    lag = max(0, int(config.EXECUTION_LAG if execution_lag is None
+                     else execution_lag))
 
     _require_honest_window(spec, strategy_key, start, strict)
 
-    pre = _preload(spec, start, end, rebalance)
+    pre = _preload(spec, start, end)
     adj_close_all = pre.ohlc[0].ffill() if not pre.ohlc[0].empty else pd.DataFrame()
     if adj_close_all.empty:
         raise ValueError('no stored prices for this universe and window')
 
     sessions = adj_close_all.index[(adj_close_all.index >= pd.Timestamp(start))
                                    & (adj_close_all.index <= pd.Timestamp(end))]
-    signal_pos = rebalance_positions(sessions, rebalance)
+    signal_pos = C.signal_positions(sessions, rebalance)
     if len(signal_pos) < 2 or signal_pos[0] + lag >= len(sessions) - 1:
         raise ValueError('backtest window too short for the rebalance frequency')
     dates = [sessions[p] for p in signal_pos]
@@ -334,11 +330,7 @@ def run_backtest(spec: UniverseSpec, strategy_key: str | ST.Strategy,
             break
 
         result = scorer.run(d0, n_holdings)
-        if strict and result.degraded:
-            raise DegradedBacktest(
-                f'{strategy.key} cannot be honestly backtested at {d0}: '
-                + '; '.join(result.warnings)
-                + '  (pass strict=False to measure the degraded variant anyway)')
+        _check_degraded(result, strategy, d0, strict)
 
         seg_index = sessions[p_in:p_out + 1]
         w = pd.Series(dtype=float)
@@ -383,15 +375,12 @@ def run_backtest(spec: UniverseSpec, strategy_key: str | ST.Strategy,
         prev_w = (w * rel.iloc[-1]) / float(port_rel.iloc[-1])
 
         # Rank IC over the same holding window, across every scored name.
-        if len(result.scores) >= 8:
+        if 'composite' in result.scores:
             cols = adj_close_all.columns.intersection(result.scores.index)
             px = adj_close_all.loc[seg_index, cols]
-            fwd = px.iloc[-1] / px.iloc[0] - 1.0
-            pair = pd.concat([result.scores['composite'], fwd], axis=1).dropna()
-            pair.columns = ['score', 'fwd']
-            if len(pair) >= 8:
-                ics.append({'date': seg_index[-1].date(),
-                            'ic': pair['score'].corr(pair['fwd'], method='spearman')})
+            ics.append({'date': seg_index[-1].date(),
+                        'ic': C.rank_ic(result.scores['composite'],
+                                        px.iloc[-1] / px.iloc[0] - 1.0)})
 
         for t, weight in w.items():
             holdings_log.append({'date': d0, 'ticker': t, 'weight': weight,
@@ -412,7 +401,7 @@ def run_backtest(spec: UniverseSpec, strategy_key: str | ST.Strategy,
 
     rf = _risk_free(start, end)
     metrics = compute_metrics(eq, bench, rf=rf)
-    metrics['turnover'] = float(np.mean(turnover_log)) * _periods_per_year(rebalance) \
+    metrics['turnover'] = float(np.mean(turnover_log)) * C.periods_per_year(rebalance) \
         if turnover_log else 0.0
     metrics['n_rebalances'] = len(dates)
     metrics['avg_holdings'] = n_holdings
@@ -424,13 +413,8 @@ def run_backtest(spec: UniverseSpec, strategy_key: str | ST.Strategy,
 
     ic_series = pd.Series(dtype=float)
     if ics:
-        ic_df = pd.DataFrame(ics).dropna()
-        if not ic_df.empty:
-            ic_series = ic_df.set_index('date')['ic']
-            metrics['mean_ic'] = float(ic_series.mean())
-            metrics['ic_ir'] = float(ic_series.mean() / ic_series.std()) \
-                if ic_series.std() else 0.0
-            metrics['ic_hit_rate'] = float((ic_series > 0).mean())
+        ic_series = pd.DataFrame(ics).dropna().set_index('date')['ic']
+        metrics.update(C.ic_summary(ic_series))
 
     return BacktestResult(
         equity=eq, benchmark=bench,
@@ -608,11 +592,14 @@ def run_trade_backtest(spec: UniverseSpec, strategy_key: str,
                        cost_bps: float | None = None,
                        fill_window: int = 5,
                        max_gross_pct: float = 100.0,
-                       strict: bool = True) -> BacktestResult:
+                       strict: bool = True,
+                       scan: str = 'M') -> BacktestResult:
     """
     Backtest a mid-term strategy honouring its own entry and exit rules.
 
-    Scans after the last session of each month; the resulting plans become
+    Scans after the last session of each `scan` period (monthly by default:
+    the plans carry their own exits, so the scan only sets how often new
+    entries are considered); the resulting plans become
     orders for the following sessions and the portfolio is simulated bar by
     bar (see `simulate_trades`). Gross exposure never exceeds `max_gross_pct`
     of equity, and a name already held or on order is not bought again.
@@ -622,10 +609,7 @@ def run_trade_backtest(spec: UniverseSpec, strategy_key: str,
     had lost half its weight was reported under its own name.
     """
     strategy = ST.get(strategy_key)
-    if strategy.invert:
-        raise ValueError(f'{strategy.name} is an avoid list (rank 1 is the worst '
-                         f'name); a long-only backtest of it is meaningless. Its '
-                         f'live track record grades it the right way round.')
+    _require_long_only(strategy)
     if strategy.horizon != 'mid':
         raise ValueError(f'{strategy_key} is a long-horizon strategy; '
                          f'use run_backtest instead')
@@ -633,29 +617,25 @@ def run_trade_backtest(spec: UniverseSpec, strategy_key: str,
     start = pd.to_datetime(start).date()
     end = pd.to_datetime(end or date.today()).date()
     params = params or TP.PlanParams()
-    cost_bps = config.TRANSACTION_COST_BPS if cost_bps is None else cost_bps
-    one_way = (cost_bps + config.SLIPPAGE_BPS) / 10_000.0
+    one_way = C.one_way_cost(cost_bps)
 
-    pre = _preload(spec, start, end, 'M')
+    # Before the pre-load: refusing should not cost a full data read.
+    _require_honest_window(spec, strategy_key, start, strict)
+    pre = _preload(spec, start, end)
     bars = yahoo.adjusted_bars(pre.tickers, start=start, end=end)
     if bars['close'].empty:
         return BacktestResult(pd.Series(dtype=float), pd.Series(dtype=float),
                               pd.DataFrame(), pd.DataFrame(),
                               {'note': 'no stored prices in the window'}, [])
     sessions = bars['close'].index
-    scan_pos = rebalance_positions(sessions, 'M')
+    scan_pos = C.signal_positions(sessions, scan)
 
-    _require_honest_window(spec, strategy_key, start, strict)
     scorer = _Scorer(spec, strategy_key, pre)
     signals: dict = {}
     for p in scan_pos:
         d0 = sessions[p]
         result = scorer.run(d0.date(), n_positions, plan_params=params)
-        if strict and result.degraded:
-            raise DegradedBacktest(
-                f'{strategy.key} cannot be honestly backtested at {d0.date()}: '
-                + '; '.join(result.warnings)
-                + '  (pass strict=False to measure the degraded variant anyway)')
+        _check_degraded(result, strategy, d0.date(), strict)
         if result.plans.empty:
             continue
         order = [t for t in result.scores.index if t in result.plans.index]
@@ -716,7 +696,7 @@ def compute_metrics(equity: pd.Series, benchmark: pd.Series | None = None,
     if rets.empty:
         return {}
 
-    years = max((eq.index[-1] - eq.index[0]).days / 365.25, 1e-9)
+    years = C.years_between(eq.index)
     total = float(eq.iloc[-1] / eq.iloc[0] - 1.0)
     cagr = float((eq.iloc[-1] / eq.iloc[0]) ** (1 / years) - 1.0)
 
@@ -746,7 +726,7 @@ def compute_metrics(equity: pd.Series, benchmark: pd.Series | None = None,
     if benchmark is not None and len(benchmark) > 1:
         b = benchmark.reindex(eq.index).ffill().dropna()
         if len(b) > 1:
-            b_years = max((b.index[-1] - b.index[0]).days / 365.25, 1e-9)
+            b_years = C.years_between(b.index)
             b_cagr = float((b.iloc[-1] / b.iloc[0]) ** (1 / b_years) - 1.0)
             out['benchmark_cagr'] = b_cagr
             out['excess_cagr'] = cagr - b_cagr
@@ -771,6 +751,3 @@ def _benchmark_curve(start: date, end: date, index) -> pd.Series:
     s = s / s.iloc[0]
     return s.reindex(index).ffill().bfill()
 
-
-def _periods_per_year(rebalance: str) -> int:
-    return {'M': 12, 'Q': 4, 'SA': 2, 'A': 1}.get(rebalance, 12)

@@ -14,6 +14,7 @@ import pytest
 
 from core import market_calendar as MC
 from quant import backtest as BT
+from quant import common as C
 from quant import research as RS
 from quant import tradeplan as TP
 
@@ -27,7 +28,7 @@ def _sessions(start: str, end: str) -> pd.DatetimeIndex:
 
 def test_rebalances_fall_on_sessions_not_calendar_month_ends():
     s = _sessions('2026-01-02', '2026-06-30')
-    dates = [s[p].date() for p in BT.rebalance_positions(s, 'M')]
+    dates = [s[p].date() for p in C.signal_positions(s, 'M')]
     # Jan 31, Feb 28 2026 are weekends: the last *session* is used instead.
     assert date(2026, 1, 30) in dates and date(2026, 2, 27) in dates
     assert all(MC.is_trading_day(d) for d in dates)
@@ -36,9 +37,9 @@ def test_rebalances_fall_on_sessions_not_calendar_month_ends():
 
 def test_quarterly_and_annual_positions():
     s = _sessions('2025-01-02', '2026-12-31')
-    q = [s[p].date() for p in BT.rebalance_positions(s, 'Q')]
+    q = [s[p].date() for p in C.signal_positions(s, 'Q')]
     assert date(2025, 3, 31) in q and date(2025, 12, 31) in q
-    a = [s[p].date() for p in BT.rebalance_positions(s, 'A')]
+    a = [s[p].date() for p in C.signal_positions(s, 'A')]
     assert a == [date(2025, 1, 2), date(2025, 12, 31), date(2026, 12, 31)]
 
 
@@ -187,7 +188,7 @@ def test_costs_are_charged_on_both_sides():
 
 # ── IC forward returns ───────────────────────────────────────────
 
-def test_forward_returns_start_at_the_signal_close(monkeypatch):
+def test_forward_returns_enter_one_session_after_the_signal(monkeypatch):
     s = _sessions('2026-02-20', '2026-04-30')
     px = pd.DataFrame({'X': np.linspace(50, 120, len(s))}, index=s)
     monkeypatch.setattr(RS.yahoo, 'price_history',
@@ -195,6 +196,8 @@ def test_forward_returns_start_at_the_signal_close(monkeypatch):
                         px.loc[pd.Timestamp(start):pd.Timestamp(end)])
     as_of = date(2026, 3, 2)
     fwd = RS.forward_returns(['X'], as_of, 1)
-    start_px = px.loc[:pd.Timestamp(as_of)].iloc[-1, 0]
-    end_px = px.loc[:pd.Timestamp(as_of) + pd.Timedelta(days=30)].iloc[-1, 0]
-    assert fwd['X'] == pytest.approx(end_px / start_px - 1)
+    signal = int(px.index.get_loc(pd.Timestamp(as_of)))
+    # Not the signal-day close: the backtest cannot trade on that either.
+    entry = px.iloc[signal + 1, 0]
+    exit_ = px.iloc[signal + 1 + 21, 0]
+    assert fwd['X'] == pytest.approx(exit_ / entry - 1)

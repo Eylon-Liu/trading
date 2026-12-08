@@ -258,6 +258,17 @@ RISK_FREE_RATE = 0.05             # annual fallback when no FRED T-bill data is 
 MAX_SECTOR_SHARE = 0.30
 TRANSACTION_COST_BPS = 10.0      # one-way, per trade
 SLIPPAGE_BPS = 5.0
+# A signal is computed after a session's close and traded at the close this
+# many sessions later. Trading on the very close the signal was computed
+# from assumes you saw that close and traded in the same instant. Used by the
+# backtest, the live track record, the IC study and the research panel alike
+# (quant/common.py).
+EXECUTION_LAG = 1
+# A rank IC over fewer names than this is noise, not a measurement.
+MIN_IC_NAMES = 8
+DAYS_PER_YEAR = 365.25
+# Rebalance / scan frequency codes and how many periods each makes a year.
+REBALANCE_PERIODS_PER_YEAR = {'M': 12, 'Q': 4, 'SA': 2, 'A': 1}
 
 
 # ─────────────────────────────────────────────
