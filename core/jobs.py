@@ -118,6 +118,10 @@ def start(key: str) -> Job:
     """Start a whitelisted action. Raises KeyError / RuntimeError."""
     global _current
     action = ACTIONS[key]
+    if config.DEMO_MODE:
+        # Every action ingests, emails or spends API quota: the four things a
+        # public demo exists to refuse.
+        raise RuntimeError('Read-only demo: background jobs are disabled')
     with _lock:
         _reap()
         if _current is not None:

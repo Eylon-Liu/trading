@@ -121,3 +121,13 @@ def test_times_follow_the_configured_zone_across_dst(monkeypatch):
     # 7:00 New York is 11:00 UTC in summer and 12:00 UTC in winter.
     assert cli.scheduled_runs(_utc('2026-07-14T11:05:00'), 'America/New_York')[0] == ['morning']
     assert cli.scheduled_runs(_utc('2026-11-10T11:05:00'), 'America/New_York')[0] == []
+
+
+def test_demo_mode_refuses_every_job(monkeypatch):
+    import config
+    from core import jobs
+    monkeypatch.setattr(config, 'DEMO_MODE', True)
+    for key in jobs.ACTIONS:
+        with pytest.raises(RuntimeError, match='demo'):
+            jobs.start(key)
+    assert jobs.current() is None
