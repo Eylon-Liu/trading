@@ -167,13 +167,45 @@ def test_a_split_sized_jump_is_not_filled(fresh_db, stuck_yahoo, monkeypatch):
     assert not _errors(fresh_db).empty
 
 
-def test_a_long_gap_is_left_to_yahoo(fresh_db, monkeypatch):
+def _stuck_since(fresh_db, monkeypatch, n_sessions, stored):
     target = MC.last_completed_session()
-    days = _sessions(target, 12)
-    fresh_db.upsert(fresh_db.prices,
-                    yahoo._to_rows(_bars(days[:3], [100.0] * 3), 'TEST'))
-    monkeypatch.setattr(yahoo, '_fetch_chart',
-                        lambda *a, **k: pd.DataFrame())
+    days = _sessions(target, n_sessions)
+    fresh_db.upsert(fresh_db.prices, yahoo._to_rows(
+        _bars(days[:stored], [100.0] * stored), 'TEST'))
+    monkeypatch.setattr(yahoo, '_fetch_chart', lambda *a, **k: pd.DataFrame())
+    return target, days
+
+
+def _stored_dates(db):
+    return list(pd.to_datetime(
+        db.read_sql('SELECT date FROM prices ORDER BY date')['date']).dt.date)
+
+
+def test_a_long_gap_closes_oldest_first_over_several_runs(fresh_db, monkeypatch):
+    target, days = _stuck_since(fresh_db, monkeypatch, 10, 3)   # 7 missing
+    _massive_serves(monkeypatch, _bars(days[3:], [101.0] * 7, ticker='TEST'))
+
+    yahoo.update_prices(['TEST'])
+    assert _stored_dates(fresh_db) == days[:8], 'first run: oldest five'
+
+    yahoo.update_prices(['TEST'])
+    assert _stored_dates(fresh_db) == days, 'second run: the rest'
+
+
+def test_a_session_not_yet_served_stops_the_fill_without_a_hole(fresh_db,
+                                                                 monkeypatch):
+    target, days = _stuck_since(fresh_db, monkeypatch, 5, 2)    # 3 missing
+    # Massive has the two older sessions but not the target yet.
+    _massive_serves(monkeypatch, _bars(days[2:4], [101.0] * 2, ticker='TEST'))
+
+    yahoo.update_prices(['TEST'])
+    assert _stored_dates(fresh_db) == days[:4]
+    assert not _errors(fresh_db).empty, 'the target is still missing'
+
+
+def test_a_gap_older_than_the_lookback_is_left_alone(fresh_db, monkeypatch):
+    target, days = _stuck_since(fresh_db, monkeypatch,
+                                yahoo._GAP_FILL_LOOKBACK + 3, 2)
     asked = []
     monkeypatch.setattr(config, 'MASSIVE_API_KEY', FAKE_KEY)
     monkeypatch.setattr(massive, 'available', lambda d, now=None: True)
@@ -181,4 +213,4 @@ def test_a_long_gap_is_left_to_yahoo(fresh_db, monkeypatch):
                         lambda d: asked.append(d) or pd.DataFrame())
 
     yahoo.update_prices(['TEST'])
-    assert asked == [], 'filling only the newest days would leave a hole'
+    assert asked == [], 'a delisting should not cost requests every run'

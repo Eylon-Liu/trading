@@ -469,24 +469,45 @@ def update_prices(tickers: list[str], period: str = '10y',
     return written
 
 
-# Sessions back from the target that the Massive fill will reach for. Each
-# missing session is one request, at 5 a minute on the free plan.
+# Each missing session is one Massive request, at 5 a minute on the free
+# plan. A run fills at most this many, oldest first, so a longer gap closes
+# over successive runs.
 _GAP_FILL_SESSIONS = 5
+# A gap that starts further back than this is a delisting or a long halt, not
+# a provider hiccup; it is left alone so it does not cost requests every run.
+_GAP_FILL_LOOKBACK = 15
 # A filled close this far from the stored close is more likely a split the
 # store has not been restated for than a real move; leave it for Yahoo.
 _GAP_FILL_MAX_MOVE = 0.5
 
 
 def _missing_sessions(last: date, target: date) -> list[date]:
+    """
+    The oldest sessions after `last`, up to `target`, to ask Massive for.
+
+    Oldest first, never the newest alone: filling only the newest would move
+    the newest stored bar past a hole the incremental fetch never goes back
+    for.
+    """
     out: list[date] = []
     d = MC.next_trading_day(last)
     while d <= target:
         out.append(d)
         d = MC.next_trading_day(d)
-    # A longer gap is left to Yahoo: filling only its newest sessions would
-    # move the newest stored bar past a hole the incremental fetch never
-    # goes back for.
-    return out if len(out) <= _GAP_FILL_SESSIONS else []
+    if len(out) > _GAP_FILL_LOOKBACK:
+        return []
+    return out[:_GAP_FILL_SESSIONS]
+
+
+def _gapless_prefix(bars: pd.DataFrame, wanted: list[date]) -> pd.DataFrame:
+    """The bars for wanted[0], wanted[1], … up to the first one missing."""
+    have = set(bars['date'].dt.date)
+    keep: list[date] = []
+    for d in wanted:
+        if d not in have:
+            break
+        keep.append(d)
+    return bars[bars['date'].dt.date.isin(keep)]
 
 
 def _fill_gaps(tickers: list[str], target: date) -> int:
@@ -509,8 +530,10 @@ def _fill_gaps(tickers: list[str], target: date) -> int:
     written = 0
     filled = massive.fill_bars(missing) if massive.enabled() else {}
     for t, bars in filled.items():
-        # All of the gap or none of it, for the same reason.
-        if set(bars['date'].dt.date) != set(missing[t]):
+        # A session Massive does not serve yet (before 8:15 PM ET) or did not
+        # have ends the fill there, so no hole is left behind it.
+        bars = _gapless_prefix(bars, missing[t])
+        if bars.empty:
             continue
         last_close = _stored_close(t, have[t][1])
         first = float(bars['close'].iloc[0])
