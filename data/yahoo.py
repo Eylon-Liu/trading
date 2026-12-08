@@ -177,29 +177,12 @@ def _drop_unfinished_bar(df: pd.DataFrame, meta: dict) -> pd.DataFrame:
     return df
 
 
-def _fetch_chart(ticker: str, period: str = '10y',
-                 ttl: int | None = None,
-                 target: date | None = None) -> pd.DataFrame:
-    """Primary path: the chart endpoint, with a yfinance fallback.
+def _latest(df: pd.DataFrame) -> date | None:
+    return None if df.empty else df['date'].iloc[-1].date()
 
-    When *target* is given the chart response must include that date's bar;
-    a response that covers earlier dates but is missing *target* (Yahoo
-    sometimes returns today's bar with null OHLC values after the close)
-    falls through to the yfinance fallback instead of returning stale data.
-    """
-    payload = http.fetch_json(
-        CHART_URL.format(ticker=ticker), category='prices',
-        params={'range': period, 'interval': '1d', 'events': 'div,split'},
-        ttl=ttl,
-    )
-    df = _parse_chart(payload, ticker) if payload else pd.DataFrame()
-    if not df.empty:
-        if target is None or df['date'].iloc[-1].date() >= target:
-            return df
-        log.debug('chart API for %s missing target %s (latest %s), '
-                  'trying yfinance', ticker, target, df['date'].iloc[-1].date())
-    else:
-        log.debug('chart API empty for %s, trying yfinance', ticker)
+
+def _fetch_yfinance(ticker: str, period: str) -> pd.DataFrame:
+    """yfinance's history(). It reads the same Yahoo chart endpoint."""
     try:
         import yfinance as yf
         hist = yf.Ticker(ticker).history(period=period, auto_adjust=False)
@@ -214,10 +197,49 @@ def _fetch_chart(ticker: str, period: str = '10y',
             'adj_close': hist.get('Adj Close', hist.get('Close')),
             'volume': hist.get('Volume'),
         })
-        return out.dropna(subset=['close'])
+        return out.dropna(subset=['close']).reset_index(drop=True)
     except Exception as exc:                      # noqa: BLE001 - provider is flaky by nature
         log.debug('yfinance fallback failed for %s: %s', ticker, exc)
         return pd.DataFrame()
+
+
+def _fetch_chart(ticker: str, period: str = '10y',
+                 ttl: int | None = None,
+                 target: date | None = None) -> pd.DataFrame:
+    """Primary path: the chart endpoint, with a yfinance fallback.
+
+    When *target* is given the chart response should include that date's bar.
+    Yahoo sometimes returns the newest bar with null OHLC values after the
+    close; then:
+
+      * the cached payload is dropped, so a re-run asks Yahoo again instead of
+        reading the same incomplete answer until the cache expires;
+      * yfinance is tried, and whichever answer reaches the later date wins;
+      * if yfinance fails, the chart bars are still returned. Throwing them
+        away left a ticker days behind when one session was missing.
+
+    Gaps that remain are filled from Massive in update_prices.
+    """
+    url = CHART_URL.format(ticker=ticker)
+    params = {'range': period, 'interval': '1d', 'events': 'div,split'}
+    payload = http.fetch_json(url, category='prices', params=params, ttl=ttl)
+    df = _parse_chart(payload, ticker) if payload else pd.DataFrame()
+    latest = _latest(df)
+    if latest is not None and (target is None or latest >= target):
+        return df
+
+    if latest is None:
+        log.debug('chart API empty for %s, trying yfinance', ticker)
+    else:
+        log.debug('chart API for %s missing target %s (latest %s), '
+                  'trying yfinance', ticker, target, latest)
+        http.invalidate(url, params, category='prices')
+
+    alt = _fetch_yfinance(ticker, period)
+    alt_latest = _latest(alt)
+    if alt_latest is not None and (latest is None or alt_latest > latest):
+        return alt
+    return df
 
 
 def _existing_ranges(tickers: list[str]) -> dict[str, tuple[date, date]]:
@@ -442,8 +464,88 @@ def update_prices(tickers: list[str], period: str = '10y',
             written += db.upsert(db.prices, rows)
             db.record_ingest('prices', t, rows=len(rows))
 
+    written += _fill_gaps(sorted(t for t, _p in jobs), target)
     log.info('prices: wrote %d rows across %d tickers', written, len(jobs))
     return written
+
+
+# Sessions back from the target that the Massive fill will reach for. Each
+# missing session is one request, at 5 a minute on the free plan.
+_GAP_FILL_SESSIONS = 5
+# A filled close this far from the stored close is more likely a split the
+# store has not been restated for than a real move; leave it for Yahoo.
+_GAP_FILL_MAX_MOVE = 0.5
+
+
+def _missing_sessions(last: date, target: date) -> list[date]:
+    out: list[date] = []
+    d = MC.next_trading_day(last)
+    while d <= target:
+        out.append(d)
+        d = MC.next_trading_day(d)
+    # A longer gap is left to Yahoo: filling only its newest sessions would
+    # move the newest stored bar past a hole the incremental fetch never
+    # goes back for.
+    return out if len(out) <= _GAP_FILL_SESSIONS else []
+
+
+def _fill_gaps(tickers: list[str], target: date) -> int:
+    """
+    Fill sessions Yahoo left empty from Massive, then record what is still
+    missing as an ingest error instead of a silent success.
+
+    Only tickers that already have history are filled: a first load needs
+    Yahoo's full, dividend-adjusted series.
+    """
+    from data import massive
+
+    have = _existing_ranges(tickers)
+    missing = {t: _missing_sessions(hi, target)
+               for t, (_lo, hi) in have.items() if hi < target}
+    missing = {t: ds for t, ds in missing.items() if ds}
+    if not missing:
+        return 0
+
+    written = 0
+    filled = massive.fill_bars(missing) if massive.enabled() else {}
+    for t, bars in filled.items():
+        # All of the gap or none of it, for the same reason.
+        if set(bars['date'].dt.date) != set(missing[t]):
+            continue
+        last_close = _stored_close(t, have[t][1])
+        first = float(bars['close'].iloc[0])
+        if last_close and abs(first / last_close - 1) > _GAP_FILL_MAX_MOVE:
+            log.warning('prices: massive close for %s (%.2f) is %.0f%% from '
+                        'the stored %.2f — not filled', t, first,
+                        abs(first / last_close - 1) * 100, last_close)
+            continue
+        rows = _to_rows(bars, t)
+        if rows:
+            written += db.upsert(db.prices, rows)
+            db.record_ingest('prices', t, rows=len(rows))
+
+    have = _existing_ranges(list(missing))
+    still = sorted(t for t, (_lo, hi) in have.items() if hi < target)
+    for t in still:
+        db.record_ingest('prices', t,
+                         error=f'no bar for {target} from Yahoo'
+                               + (' or Massive' if massive.enabled() else ''))
+    if filled or still:
+        log.info('prices: %d ticker(s) behind %s; filled %d from Massive%s',
+                 len(missing), target, len(missing) - len(still),
+                 f'; still missing: {", ".join(still)}' if still else '')
+    if still and not massive.enabled():
+        log.info('prices: set MASSIVE_API_KEY to fill these from a second '
+                 'provider')
+    return written
+
+
+def _stored_close(ticker: str, day: date) -> float | None:
+    px = db.read_sql('SELECT close FROM prices WHERE ticker = :t AND date = :d',
+                     {'t': ticker, 'd': str(day)})
+    if px.empty or px['close'].iloc[0] is None:
+        return None
+    return float(px['close'].iloc[0])
 
 
 def _f(v) -> float | None:

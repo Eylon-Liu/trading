@@ -108,6 +108,19 @@ def _cache_read(path: Path, ttl: int) -> bytes | None:
         return None
 
 
+def invalidate(url: str, params: dict | None = None,
+               category: str = '_default') -> None:
+    """
+    Drop a cached response. For a payload that arrived with HTTP 200 but is
+    known to be incomplete, so the next call asks the provider again instead
+    of serving it from cache until its TTL runs out.
+    """
+    try:
+        _cache_path(url, params, category).unlink(missing_ok=True)
+    except OSError as exc:
+        log.debug('cache invalidate failed for %s: %s', url, exc)
+
+
 def _cache_write(path: Path, payload: bytes) -> None:
     try:
         tmp = path.with_suffix('.tmp')
