@@ -97,6 +97,7 @@ RATE_LIMITS = {
     'fred.stlouisfed.org': 2.0,
     'api.nasdaq.com': 1.0,
     'finnhub.io': 1.0,
+    'api.massive.com': 5 / 60,   # free Stocks Basic: 5 requests a minute
     '_default': 3.0,
 }
 
@@ -368,6 +369,10 @@ LLM_MODEL = os.environ.get('LLM_MODEL', 'claude-opus-5')
 # the multi-class filers whose consolidated share count SEC does not
 # publish. Get a key at finnhub.io/register
 FINNHUB_API_KEY = os.environ.get('FINNHUB_API_KEY')
+
+# Massive (formerly Polygon.io) — optional, free Stocks Basic plan. Fills
+# daily bars Yahoo leaves empty (data/massive.py). Get a key at massive.com
+MASSIVE_API_KEY = (os.environ.get('MASSIVE_API_KEY') or '').strip() or None
 
 GEMINI_API_KEY = (os.environ.get('GEMINI_API_KEY')
                   or os.environ.get('GOOGLE_API_KEY'))
