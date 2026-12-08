@@ -36,6 +36,8 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 
+from quant import common as C
+
 log = logging.getLogger(__name__)
 
 MIN_FAMILIES = 2
@@ -219,8 +221,8 @@ def agreement_study(spec, start: date | str, end: date | str | None = None,
     Forward return by number of agreeing families, over many dates.
 
     At each date the consensus is computed point-in-time; every ranked name's
-    return over the next `horizon_months` (from that date's close, versus
-    SPY over the same window) is grouped by its vote count. Returns
+    return over the next `horizon_months` (entered config.EXECUTION_LAG
+    sessions after that date's close, versus SPY over the same window) is grouped by its vote count. Returns
     {'buckets': per-vote table, 'by_date': per-date rows, 'agreement_ic':
     mean Spearman correlation between votes and forward excess return}.
     """
@@ -231,8 +233,12 @@ def agreement_study(spec, start: date | str, end: date | str | None = None,
     start = pd.to_datetime(start).date()
     end = pd.to_datetime(end or date.today()).date()
     rows, ics = [], []
+    from core import market_calendar as MC
     for ts in pd.date_range(start, end, freq=freq):
+        # The last real session of the period: a month-end can be a Saturday.
         d0 = ts.date()
+        if not MC.is_trading_day(d0):
+            d0 = MC.previous_trading_day(d0)
         if d0 + timedelta(days=int(horizon_months * 30.44)) > end:
             continue
         if progress:
@@ -250,7 +256,7 @@ def agreement_study(spec, start: date | str, end: date | str | None = None,
         if len(ex) < 8:
             continue
         votes = sc['votes'].reindex(ex.index)
-        ics.append({'date': d0, 'ic': float(votes.corr(ex, method='spearman'))})
+        ics.append({'date': d0, 'ic': C.rank_ic(votes, ex)})
         for t in ex.index:
             rows.append({'date': d0, 'ticker': t, 'votes': int(votes[t]),
                          'excess': float(ex[t])})
