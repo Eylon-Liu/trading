@@ -219,6 +219,165 @@ def check_price_cadence() -> list[Finding]:
     return out
 
 
+# A one-day move within this factor of a recorded split's ratio, near that
+# split, is the split itself left unrestated in the stored history.
+SPLIT_MATCH_TOL = 1.05
+SPLIT_MATCH_DAYS = 90
+# A bar this far from both neighbours, which agree with each other, is a
+# glitch: a real move does not undo itself overnight to the cent. FOSL's
+# +54% squeeze on 2020-06-08 (10M shares, an intraday range covering it)
+# was real and sits below this.
+SPIKE_MOVE = 1.6
+SPIKE_RETURN = 1.1
+
+
+def check_price_basis() -> list[Finding]:
+    """
+    Breaks in a member's price history that no trade made.
+
+    AVB carried a 2.793 split on 2026-08-17 that reached the store only for
+    the month before it: bars from 07-17 were restated, everything earlier
+    was not, and one bar on 08-14 was back on the old basis. The series
+    "fell" 65% on 07-17, "rose" 180% on 08-14 and "fell" 65% again on 08-17,
+    its valuation ratios read 2.8x cheap, and a value screen picked it.
+    Each bar was well formed; only its neighbours show it is wrong.
+
+    Only names while they are index members (with a margin) are checked:
+    that is when a bar can reach a screen or a backtest.
+    """
+    moves = db.read_sql("""
+        WITH m AS (SELECT ticker, MIN(as_of) AS a, MAX(as_of) AS b
+                   FROM index_members GROUP BY ticker),
+        p AS (
+            SELECT ticker, date, close,
+                   LAG(close) OVER w AS prev, LEAD(close) OVER w AS next
+            FROM prices
+            WHERE close > 0 AND ticker IN (SELECT ticker FROM m)
+            WINDOW w AS (PARTITION BY ticker ORDER BY date))
+        SELECT p.ticker, p.date, p.prev, p.close, p.next
+        FROM p JOIN m ON m.ticker = p.ticker
+        WHERE p.prev > 0 AND (p.close >= 1.25 * p.prev OR p.close <= 0.8 * p.prev)
+          AND p.date BETWEEN date(m.a, '-30 day') AND date(m.b, '+95 day')
+    """, parse_dates=['date'])
+    if moves.empty:
+        return []
+    moves['lr'] = np.log(moves['close'] / moves['prev'])
+    out = []
+
+    back = np.log(moves['next'] / moves['prev']).abs()
+    spikes = moves[(moves['lr'].abs() >= np.log(SPIKE_MOVE))
+                   & (back <= np.log(SPIKE_RETURN))]
+    if not spikes.empty:
+        out.append(Finding(
+            'one-bar price spike', 'error', len(spikes),
+            f'{len(spikes)} bar(s) sit {SPIKE_MOVE - 1:.0%} or more away from '
+            f'both neighbours, which agree with each other: a bar from another '
+            f'basis or another security, not a trade.',
+            [(r.ticker, f'{r.date.date()} {r.prev:.2f}→{r.close:.2f}→{r.next:.2f}')
+             for r in spikes.tail(6).itertuples()]))
+
+    splits = db.read_sql('SELECT ticker, date, ratio FROM splits WHERE ratio > 0',
+                         parse_dates=['date'])
+    if not splits.empty:
+        near = moves.merge(splits, on='ticker', suffixes=('', '_split'))
+        near = near[(near['date'] - near['date_split']).abs()
+                    <= pd.Timedelta(days=SPLIT_MATCH_DAYS)]
+        size = np.log(near['ratio']).abs()
+        hit = near[(size >= np.log(1.25))
+                   & ((near['lr'].abs() - size).abs() <= np.log(SPLIT_MATCH_TOL))]
+        hit = hit.drop_duplicates(['ticker', 'date'])
+        if not hit.empty:
+            out.append(Finding(
+                'split left unrestated', 'error', len(hit),
+                f'{len(hit)} one-day move(s) match a recorded split of the same '
+                f'name: part of its history is on the pre-split basis. Every '
+                f'return across the break, and every ratio priced off it, is '
+                f'wrong by the split ratio.',
+                [(r.ticker, f'{r.date.date()} {np.exp(r.lr) - 1:+.0%} '
+                            f'(split {r.date_split.date()} {r.ratio:.4g})')
+                 for r in hit.tail(6).itertuples()]))
+    return out
+
+
+# An S&P 500, Nasdaq-100 or Dow member trades millions of shares a day. A
+# series averaging this little while the name was a member is another
+# security's: Yahoo's PARA, after Paramount became PSKY, is a thinly traded
+# instrument quoted near $100,000, and it stood in for Paramount for three
+# years of membership.
+MEMBER_MIN_AVG_VOLUME = 20_000
+
+
+def check_member_prices() -> list[Finding]:
+    """Large-index members whose stored bars cannot be the member's."""
+    df = db.read_sql("""
+        WITH m AS (SELECT ticker, MIN(as_of) AS a, MAX(as_of) AS b
+                   FROM index_members WHERE index_symbol IN ('SPY', 'QQQ', 'DIA')
+                   GROUP BY ticker)
+        SELECT p.ticker, COUNT(*) AS n, AVG(p.volume) AS vol,
+               MIN(p.close) AS lo, MAX(p.close) AS hi
+        FROM prices p JOIN m ON m.ticker = p.ticker AND p.date BETWEEN m.a AND m.b
+        GROUP BY p.ticker
+        HAVING COUNT(*) >= 20 AND AVG(p.volume) < :v
+    """, {'v': MEMBER_MIN_AVG_VOLUME})
+    if df.empty:
+        return []
+    return [Finding(
+        'member priced by another security', 'error', len(df),
+        f'{len(df)} index member(s) average under {MEMBER_MIN_AVG_VOLUME:,} '
+        f'shares a day across their membership — not a large-cap stock. The '
+        f'symbol now belongs to something else and its bars stand in for the '
+        f'member in every screen and backtest of that period.',
+        [(r.ticker, f'{r.vol:,.0f}/day, {r.lo:,.2f}–{r.hi:,.2f}')
+         for r in df.head(6).itertuples()])]
+
+
+# How many names each index resolves to, give or take dual-class lines and a
+# pending change. Outside the range the membership read is broken, not the
+# index: from 2026-12-05 the S&P 500 resolved to 479 names.
+INDEX_SIZE = {'SPY': (495, 510), 'QQQ': (97, 104), 'DIA': (30, 30)}
+# Share of a fund's weight its filed holdings must match to a ticker. Below
+# this, members are missing from the snapshot (McDonald's, Lowe's and 19
+# others were, 1.97% of SPY) or matched to the wrong company.
+NPORT_MIN_MATCHED_WEIGHT = 99.0
+
+
+def check_index_resolution(as_of: date | None = None) -> list[Finding]:
+    """The universe each index resolves to today, and how well filings match."""
+    from data import members as M
+    as_of = as_of or date.today()
+    out = []
+    wrong = []
+    for idx, (lo, hi) in INDEX_SIZE.items():
+        n = len(M.members_asof(idx, as_of))
+        if n and not lo <= n <= hi:
+            wrong.append((idx, f'{n} names, expected {lo}–{hi}'))
+    if wrong:
+        out.append(Finding(
+            'index resolves to the wrong size', 'error', len(wrong),
+            f'{len(wrong)} index universe(s) resolve to a number of members the '
+            f'index cannot have. Every screen on it is missing names or '
+            f'carries ones that left.', wrong))
+
+    filed = db.read_sql("""
+        SELECT m.index_symbol, m.as_of, SUM(m.weight) AS w, COUNT(*) AS n
+        FROM index_members m
+        JOIN (SELECT index_symbol, MAX(as_of) AS d FROM index_members
+              WHERE source = 'nport' GROUP BY index_symbol) last
+          ON last.index_symbol = m.index_symbol AND last.d = m.as_of
+        WHERE m.source = 'nport' GROUP BY m.index_symbol, m.as_of""")
+    low = filed[filed['w'] < NPORT_MIN_MATCHED_WEIGHT]
+    if not low.empty:
+        out.append(Finding(
+            'filed holdings unmatched', 'warning', len(low),
+            f'The newest N-PORT filing of {len(low)} fund(s) matches under '
+            f'{NPORT_MIN_MATCHED_WEIGHT:g}% of its weight to tickers. The rest '
+            f'are holdings the name map misses; their weights, and the index '
+            f'weight checks built on them, are incomplete.',
+            [(r.index_symbol, f'{r.as_of} {r.w:.2f}% in {r.n} names')
+             for r in low.itertuples()]))
+    return out
+
+
 # FRED publishes daily series a business day or two late; past this the
 # series has stopped updating rather than lagging.
 MACRO_MAX_LAG_DAYS = 7
@@ -814,7 +973,8 @@ def run_all(factors: pd.DataFrame | None = None,
     """Every check. Store-level ones always run; factor ones need a frame."""
     findings: list[Finding] = []
     for check in (check_price_sanity, check_price_freshness,
-                  check_price_cadence, check_macro_freshness, check_filing_dates,
+                  check_price_cadence, check_price_basis, check_member_prices,
+                  check_index_resolution, check_macro_freshness, check_filing_dates,
                   check_split_coverage, check_split_events,
                   check_ticker_lineage, check_index_duplicates):
         try:

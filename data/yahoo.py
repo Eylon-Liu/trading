@@ -352,6 +352,17 @@ def _relisted(df: pd.DataFrame, last_stored: date) -> bool:
 RELIST_GAP_DAYS = 30
 
 
+def _ends_before(df: pd.DataFrame, last_stored: date) -> bool:
+    """
+    The provider's newest bar is older than the newest stored one.
+
+    The provider has dropped the listing: what it still serves is a bar
+    rebuilt from a stale quote. AVB, gone after 2026-08-24, came back as a
+    single 2026-08-14 bar on the pre-split basis, 180% above its neighbours.
+    """
+    return df['date'].iloc[-1].date() < last_stored
+
+
 def _period_for(last: date | None, full_period: str,
                 target: date | None = None) -> str | None:
     """
@@ -459,6 +470,10 @@ def update_prices(tickers: list[str], period: str = '10y',
     Returns the number of rows written.
     """
     tickers = sorted({t for t in tickers if t})
+    reused = [t for t in tickers if t in config.REUSED_SYMBOLS]
+    for t in reused:
+        log.info('prices: %s not fetched — %s', t, config.REUSED_SYMBOLS[t])
+    tickers = [t for t in tickers if t not in config.REUSED_SYMBOLS]
     if not tickers:
         return 0
 
@@ -504,6 +519,13 @@ def update_prices(tickers: list[str], period: str = '10y',
                             t, have[t][1], df['date'].iloc[0].date())
                 db.record_ingest('prices', t, error='provider history starts after the '
                                  'stored one ends — symbol reused; not appended')
+                continue
+            if t in have and _ends_before(df, have[t][1]):
+                log.warning('prices: %s provider history ends %s, before the stored '
+                            '%s — a delisted name\'s leftover quote; not written',
+                            t, df['date'].iloc[-1].date(), have[t][1])
+                db.record_ingest('prices', t, error='provider history ends before the '
+                                 'stored one — delisted; not written')
                 continue
             if t in have and not force:
                 stored = _stored_bars(t, df['date'].min().date())

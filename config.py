@@ -229,6 +229,15 @@ ADV_WINDOW = 20
 # trading (acquired, delisted, halted); forward-filled, its last close would
 # keep being scored as if current.
 PRICE_STALE_SESSIONS = 3
+# Former index members whose symbol the price provider now gives to another
+# security, so a fetch would store that security's bars under the member's
+# name. Never priced from the provider; quant/validate.check_member_prices
+# finds new cases. Remove an entry if the symbol is reassigned to a company
+# the store should price.
+REUSED_SYMBOLS = {
+    'PARA': 'Paramount Global trades as PSKY since August 2025; Yahoo\'s PARA '
+            'is an unrelated instrument quoted near $100,000',
+}
 
 
 # ─────────────────────────────────────────────

@@ -115,7 +115,14 @@ _CORP_STOPWORDS = {
     'inc', 'incorporated', 'corp', 'corporation', 'co', 'company', 'the',
     'plc', 'ltd', 'limited', 'holdings', 'holding', 'group', 'class', 'cl',
     'sa', 'nv', 'ag', 'lp', 'llc', 'lc', 'trust', 'adr', 'and', 'of', 'new',
-    'com', 'cos', 'intl', 'international',
+    'com', 'cos', 'companies', 'intl', 'international',
+}
+
+# States a filer's SEC name may end with ("VERTEX PHARMACEUTICALS INC / MA",
+# "US BANCORP DE"), when the slashes around them are missing or spaced.
+_STATE_SUFFIXES = {
+    'de', 'ma', 'md', 'ny', 'nj', 'pa', 'oh', 'va', 'mn', 'wa', 'ca', 'tx',
+    'ga', 'fl', 'nc', 'ct', 'il', 'mi', 'wi', 'in', 'tn', 'mo', 'or', 'az',
 }
 
 
@@ -131,13 +138,37 @@ def _normalize_company(name: str) -> str:
     tokens makes word order irrelevant.
     """
     n = (name or '').lower()
-    n = re.sub(r'[/\\][a-z]{2}[/\\]?\s*$', ' ', n)   # trailing /de, /ma/, \de\
+    n = re.sub(r'\s*[/\\]\s*[a-z]{2}\s*[/\\]?\s*$', ' ', n)  # /de, /ma/, \de\, / ma
     n = n.replace('&', ' and ')
     n = re.sub(r'\bclass\s+[abc]\b', ' ', n)         # "class a", not bare "a"
+    n = re.sub(r"['’]", '', n)                   # McDonald's / MCDONALDS
+    n = re.sub(r'\bpublic\s+(ltd|limited)\b', ' plc ', n)   # CRH PUBLIC LTD CO
     n = re.sub(r'[^a-z0-9 ]', ' ', n)
 
-    tokens = [t for t in n.split() if t and t not in _CORP_STOPWORDS]
+    words = n.split()
+    if len(words) > 2 and words[-1] in _STATE_SUFFIXES:
+        words = words[:-1]
+    # Initials come as one token on one side and as letters on the other:
+    # "WW Grainger" / "W.W. GRAINGER", "DR Horton" / "HORTON D R".
+    tokens = [t for t in _join_initials(words) if t not in _CORP_STOPWORDS]
     return ' '.join(sorted(set(tokens)))
+
+
+def _join_initials(words: list[str]) -> list[str]:
+    """Runs of single letters as one token: ['w', 'w', 'grainger'] -> ['ww', 'grainger']."""
+    out: list[str] = []
+    run = ''
+    for w in words:
+        if len(w) == 1 and w.isalpha():
+            run += w
+            continue
+        if run:
+            out.append(run)
+            run = ''
+        out.append(w)
+    if run:
+        out.append(run)
+    return out
 
 
 # ─────────────────────────────────────────────
@@ -518,15 +549,26 @@ def members_asof(index_symbol: str, as_of: date | str,
     Takes the most recent snapshot at or before `as_of`. Because N-PORT rows
     are stamped with the filing date, respecting the ~2-month reporting lag
     falls out of the same comparison rather than needing a special case.
+
+    `auto` enumerates from the Wikipedia revisions wherever the index has
+    them, and from N-PORT only where it does not (QQQ, IWM). N-PORT is for
+    validating and weighting: a filing describes holdings two months before
+    the date it is stamped with, so as the newest snapshot it replaced a
+    newer membership with an older one, and the holdings its names fail to
+    match drop out. SPY's filing of 2026-11-25 (holdings at 09-30) made the
+    S&P 500 479 names for the screens of Dec 5-8 — no McDonald's, Lowe's,
+    TJX or Vertex, and none of October's additions.
     """
     as_of = pd.to_datetime(as_of).date()
 
     if source == 'auto':
-        src_clause = ''
-        params = {'idx': index_symbol, 'ts': as_of.isoformat()}
-    else:
-        src_clause = 'AND source = :src'
-        params = {'idx': index_symbol, 'ts': as_of.isoformat(), 'src': source}
+        has_wiki = db.read_sql(
+            "SELECT 1 FROM index_members WHERE index_symbol = :idx "
+            "AND source = 'wiki_revision' AND as_of <= :ts LIMIT 1",
+            {'idx': index_symbol, 'ts': as_of.isoformat()})
+        source = 'wiki_revision' if not has_wiki.empty else 'nport'
+    src_clause = 'AND source = :src'
+    params = {'idx': index_symbol, 'ts': as_of.isoformat(), 'src': source}
 
     snap = db.read_sql(f"""
         SELECT as_of, source FROM index_members
