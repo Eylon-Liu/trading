@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 from dash import Input, Output, State, callback, ctx, dcc, html, no_update
 
+import config
 from ui import components as C
 from ui import theme as TH
 
@@ -126,6 +127,11 @@ def _f(v):
 def _act(_a, _c, _l, _wa, _wr, ticker, shares, cost, opened, stop, target,
          act_ticker, act_price, act_stop, act_target, wl_tickers, wl_note,
          version):
+    if config.DEMO_MODE:
+        # One shared database: a visitor's lot or watch-list edit would be
+        # what every later visitor sees.
+        return ('🔒 The portfolio and watch list are read-only in this '
+                'public demo.'), no_update
     from quant import portfolio as PF
     trig = ctx.triggered_id
     try:

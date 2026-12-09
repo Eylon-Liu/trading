@@ -150,9 +150,11 @@ def _price_returns(tickers: list[str], as_of: date,
 
 
 BENCH_TICKERS = ['SPY', 'QQQ', 'DIA', 'IWM']
+# ETF returns, not index levels: they differ from the index by dividends and
+# the closing print, so the label says which one is shown.
 BENCH_LABELS = {
-    'SPY': 'S&P 500', 'QQQ': 'Nasdaq 100',
-    'DIA': 'Dow 30', 'IWM': 'Russell 2000',
+    'SPY': 'S&P 500 · SPY', 'QQQ': 'Nasdaq 100 · QQQ',
+    'DIA': 'Dow 30 · DIA', 'IWM': 'Russell 2000 · IWM',
 }
 
 
@@ -167,6 +169,7 @@ def _index_performance(as_of: date) -> dict | None:
                              field='adj_close')
     if px.empty or len(px) < 2:
         return None
+    expected = expected_session(as_of)
     result = {}
     for sym in BENCH_TICKERS:
         if sym not in px.columns:
@@ -179,10 +182,12 @@ def _index_performance(as_of: date) -> dict | None:
                if len(col) >= 6 else None)
         idx_1m = max(0, len(col) - 22)
         r1m = col.iloc[-1] / col.iloc[idx_1m] - 1
+        bar = col.index[-1].date()
         result[sym] = {
             'label': BENCH_LABELS.get(sym, sym),
             'price': col.iloc[-1],
             '1d': r1d, '5d': r5d, '1m': r1m,
+            'date': bar, 'stale': bar < expected,
         }
     return result if result else None
 
@@ -625,6 +630,44 @@ def _newest_bar(ticker: str) -> date | None:
     return pd.to_datetime(row['d'].iloc[0]).date()
 
 
+def price_gaps(expected: date) -> pd.DataFrame:
+    """
+    Tickers priced in the last two weeks whose newest bar predates `expected`.
+
+    The benchmark alone is not a sufficient test: on 2026-12-03 SPY was
+    current while QQQ, DIA, IWM and 26 stocks were a session behind.
+    """
+    return db.read_sql(
+        "SELECT ticker, MAX(date) AS last FROM prices WHERE date >= :since "
+        "AND ticker NOT LIKE '^%' GROUP BY ticker HAVING MAX(date) < :exp "
+        "ORDER BY last, ticker",
+        {'since': str(expected - timedelta(days=14)), 'exp': str(expected)},
+        parse_dates=['last'])
+
+
+def _price_gap_warnings(expected: date) -> list[str]:
+    gaps = price_gaps(expected)
+    if gaps.empty:
+        return []
+    out = []
+    bench = gaps[gaps['ticker'].isin(BENCH_TICKERS)]
+    if not bench.empty:
+        out.append('Market snapshot not current for '
+                   + ', '.join(f'{t} ({_fmt_day(d)})'
+                               for t, d in zip(bench['ticker'], bench['last']))
+                   + ' — its daily change is for that earlier session.')
+    stocks = gaps[~gaps['ticker'].isin(BENCH_TICKERS)]
+    if not stocks.empty:
+        shown = ', '.join(f'{t} ({_fmt_day(d)})' for t, d in
+                          zip(stocks['ticker'][:12], stocks['last'][:12]))
+        more = f' and {len(stocks) - 12} more' if len(stocks) > 12 else ''
+        out.append(f'{len(stocks)} stock(s) have no {_fmt_day(expected)} close '
+                   f'(provider gap, halt or delisting): {shown}{more}. Names '
+                   f'without a price for {config.PRICE_STALE_SESSIONS} sessions '
+                   f'are left out of the screens.')
+    return out
+
+
 def freshness_warnings(as_of: date, data_through: date | None) -> list[str]:
     """
     Plain statements of anything stale, for the top of the email.
@@ -642,6 +685,8 @@ def freshness_warnings(as_of: date, data_through: date | None) -> list[str]:
         out.append(f'Prices are current only to the {_fmt_day(newest)} close; '
                    f'the last completed session was {_fmt_day(expected)}. '
                    f'The price ingest may have failed — check logs/.')
+    else:
+        out.extend(_price_gap_warnings(expected))
     if data_through is not None and data_through < expected:
         out.append(f'Screens were last run for {_fmt_day(data_through)}, not '
                    f'{_fmt_day(expected)}. Rankings and signals below are '
@@ -1016,12 +1061,15 @@ def _render_bench(bench: dict | None) -> str:
             week_str += (f' &nbsp;1M <span style="color:{m_color}">'
                          f'{r1m:+.1%}</span>')
         week_str += '</span>'
+        stale = (f'<div class="muted" style="font-size:.65rem;color:#ffb347">'
+                 f'⚠️ {_fmt_day(info["date"])} close — not current</div>'
+                 if info.get('stale') else '')
         parts.append(
             f'<div class="metric">'
             f'<div class="metric-val" style="color:{color}">'
             f'{r1d:+.2%}</div>'
-            f'<div class="metric-lbl">{info["label"]}</div>'
-            f'{week_str}</div>')
+            f'<div class="metric-lbl">{_esc(info["label"])}</div>'
+            f'{week_str}{stale}</div>')
     parts.append('</div>')
     return ''.join(parts)
 

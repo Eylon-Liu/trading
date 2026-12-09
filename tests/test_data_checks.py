@@ -260,3 +260,158 @@ def test_the_weight_audit_dates_a_historical_mismatch(fresh_db, monkeypatch):
     [err] = V.check_index_weights_history('SPY')
     assert err.check == 'index member mismatch'
     assert err.examples[0][0] == 'FOXA' and '2019-11-18' in err.examples[0][1]
+
+
+# ─────────────────────────────────────────────
+# PRICE AND MACRO FRESHNESS (December 2026)
+# ─────────────────────────────────────────────
+
+def _priced(db, ticker, days, close=100.0):
+    from data import yahoo
+    rows = [{'ticker': ticker, 'date': d, 'open': close, 'high': close * 1.01,
+             'low': close * 0.99, 'close': close, 'adj_close': close,
+             'volume': 1e6} for d in days]
+    db.upsert(db.prices, rows)
+
+
+def _last_sessions(n):
+    from core import market_calendar as MC
+    out = [MC.last_completed_session()]
+    while len(out) < n:
+        out.append(MC.previous_trading_day(out[-1]))
+    return sorted(out)
+
+
+def test_a_name_that_stopped_trading_is_not_screened(fresh_db):
+    """Bio-Techne's last bar was Dec 1; forward-filled, it was ranked on Dec 4."""
+    from quant import engine as ENG
+    days = _last_sessions(10)
+    _priced(fresh_db, 'LIVE', days)
+    _priced(fresh_db, 'LAGS', days[:-1])         # one session behind: kept
+    _priced(fresh_db, 'GONE', days[:6])          # four sessions without a bar
+    raw = pd.DataFrame({'x': [1.0, 2.0, 3.0, 4.0]},
+                       index=['LIVE', 'LAGS', 'GONE', 'NONE'])
+    kept, note = ENG._drop_unpriced(raw, days[-1])
+    assert list(kept.index) == ['LIVE', 'LAGS', 'NONE']
+    assert f'GONE (last {days[5]})' in note and 'NONE' not in note
+
+
+def test_a_universe_wide_price_outage_is_flagged_not_dropped(fresh_db):
+    from quant import engine as ENG
+    days = _last_sessions(10)
+    for t in ('A', 'B', 'C'):
+        _priced(fresh_db, t, days[:5])
+    _priced(fresh_db, 'D', days)
+    raw = pd.DataFrame({'x': [1.0] * 4}, index=['A', 'B', 'C', 'D'])
+    kept, note = ENG._drop_unpriced(raw, days[-1])
+    assert len(kept) == 4 and 'ingest looks broken' in note
+
+
+def test_the_backtest_path_drops_the_same_names():
+    from quant import engine as ENG
+    days = pd.to_datetime(_last_sessions(10))
+    close = pd.DataFrame({'LIVE': [1.0] * 10, 'GONE': [1.0] * 6 + [np.nan] * 4},
+                         index=days)
+    raw = pd.DataFrame({'x': [1.0, 2.0]}, index=['LIVE', 'GONE'])
+    kept, note = ENG._drop_unpriced(raw, days[-1].date(), (close,) * 4)
+    assert list(kept.index) == ['LIVE'] and 'GONE' in note
+
+
+def test_report_names_every_stale_index_etf_and_stock(fresh_db):
+    """On Dec 3 SPY was current, so nothing said QQQ, DIA, IWM were a day old."""
+    from reports import builder as B
+    days = _last_sessions(5)
+    for t in ('SPY', 'IWM', 'AAPL'):
+        _priced(fresh_db, t, days)
+    for t in ('QQQ', 'NVDA'):
+        _priced(fresh_db, t, days[:-1])
+    text = ' '.join(B.freshness_warnings(date.today(), days[-1]))
+    assert 'Market snapshot not current for QQQ' in text
+    assert '1 stock(s)' in text and 'NVDA' in text
+    assert 'IWM' not in text and 'AAPL' not in text
+
+
+def test_a_stale_index_row_is_labelled_in_the_snapshot():
+    from reports import builder as B
+    day = _last_sessions(2)[0]
+    html = B._render_bench({'QQQ': {'label': 'Nasdaq 100 · QQQ', '1d': -0.02,
+                                    '5d': None, '1m': None, 'date': day,
+                                    'stale': True}})
+    assert 'not current' in html and 'QQQ' in html
+
+
+def test_audit_flags_prices_behind_the_last_session(fresh_db):
+    days = _last_sessions(5)
+    _priced(fresh_db, 'AAPL', days)
+    _priced(fresh_db, 'NVDA', days[:-2])
+    [f] = V.check_price_freshness()
+    assert f.count == 1 and f.examples[0] == ('NVDA', str(days[-3]))
+
+
+def _month(db, ticker, first_day_bar=None, volume=1e6, spread=2):
+    """Daily bars for March 2021 (the 1st is a Monday) at 100 ± `spread`."""
+    from core import market_calendar as MC
+    days = [d for d in pd.date_range('2021-03-01', '2021-03-31').date
+            if MC.is_trading_day(d)]
+    rows = [{'ticker': ticker, 'date': d, 'open': 100.0,
+             'high': 100.0 + i % (spread + 1), 'low': 100.0 - i % (spread + 1),
+             'close': 100.0, 'adj_close': 100.0, 'volume': volume}
+            for i, d in enumerate(days)]
+    if first_day_bar:
+        rows[0].update(first_day_bar)
+    db.upsert(db.prices, rows)
+    return rows
+
+
+def test_audit_flags_a_monthly_bar_written_over_a_daily_one(fresh_db):
+    rows = _month(fresh_db, 'MNTH')
+    others = rows[1:]
+    _month(fresh_db, 'MNTH', {'high': max(r['high'] for r in others) + 1,
+                              'low': min(r['low'] for r in others) - 1,
+                              'volume': sum(r['volume'] for r in others) * 1.05})
+    found = {f.check: f for f in V.check_price_cadence()}
+    assert found['monthly bar on the 1st'].examples == [('MNTH', '2021-03-01')]
+
+
+def test_audit_ignores_a_real_event_that_falls_on_the_1st(fresh_db):
+    """PANW's post-earnings gap of 2017-03-01 carried 8x normal volume — a real day."""
+    _month(fresh_db, 'EVNT', {'high': 104.0, 'low': 97.0, 'volume': 8e6})
+    # A dead listing the provider carries flat with no volume (HOT after the
+    # Marriott deal) is its own month's high and low, trivially.
+    _month(fresh_db, 'DEAD', volume=0.0, spread=0)
+    assert 'monthly bar on the 1st' not in {f.check for f in V.check_price_cadence()}
+
+
+def test_audit_flags_a_macro_series_that_stopped(fresh_db):
+    from datetime import timedelta
+    fresh_db.upsert(fresh_db.macro, [
+        {'series_id': 'DGS10', 'date': date.today() - timedelta(days=20), 'value': 5.0},
+        {'series_id': 'VIXCLS', 'date': date.today() - timedelta(days=1), 'value': 20.0}])
+    [f] = V.check_macro_freshness()
+    assert f.count == 1 and f.examples[0][0] == 'DGS10'
+
+
+def test_ingest_reports_tickers_the_fetch_did_not_bring_current(fresh_db, monkeypatch):
+    from data import sync as SY
+    from data import yahoo
+    days = _last_sessions(3)
+    monkeypatch.setattr(yahoo, 'update_prices', lambda ts: (
+        _priced(fresh_db, 'AAPL', days), _priced(fresh_db, 'NVDA', days[:-1]), 0)[-1])
+    said = []
+    res = SY._sync_one('prices', ['AAPL', 'NVDA'], index=None, force=True,
+                       emit=said.append)
+    assert res.failed_keys == ['NVDA']
+    assert 'NVDA' in res.detail and any('⚠️ prices' in s for s in said)
+
+
+def test_lineage_asks_edgar_for_a_count_it_accepts(monkeypatch):
+    """EDGAR began rejecting count=1 with HTTP 400 — every lookup failed."""
+    from data import sec
+    seen = {}
+    monkeypatch.setattr(sec, 'cik_for', lambda t: None)
+    monkeypatch.setattr(sec.http, 'fetch_text',
+                        lambda url, params=None, **kw: seen.update(params) or '')
+    sec._lineage_cache.pop('ZZZZ', None)
+    sec.cik_lineage('ZZZZ')
+    assert seen['count'] in {str(n) for n in (10, 20, 30, 40, 50, 60, 70, 80,
+                                              90, 100, 500)}

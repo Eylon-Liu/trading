@@ -405,8 +405,19 @@ def _sync_one(name: str, tickers: list[str], *, index: str | None,
                                 detail=f'bars current to {last_session()}')
         emit(f'{src.label}: {len(due)} of {len(tickers)} tickers stale')
         rows = yahoo.update_prices(due + [config.BENCHMARK_TICKER])
+        # A fetch can "succeed" and still not reach the session; those names
+        # would be screened on an older close with nothing to say so.
+        behind = price_gap(tickers)
+        detail = ''
+        if behind:
+            detail = (f'{len(behind)} of {len(tickers)} tickers have no bar for '
+                      f'{last_session()}: {", ".join(behind[:15])}'
+                      + (' …' if len(behind) > 15 else ''))
+            emit(f'⚠️ prices: {detail}')
+            log.warning('prices: %s', detail)
         return SourceResult(name, 'fetched', rows=rows, stale_keys=len(due),
-                            total_keys=len(tickers))
+                            total_keys=len(tickers), detail=detail,
+                            failed_keys=behind)
 
     handlers = {
         'securities': lambda ts: sec.update_securities(ts),

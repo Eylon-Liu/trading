@@ -37,15 +37,16 @@ DATABASE_URL = os.environ.get('DATABASE_URL', f'sqlite:///{DB_DIR / "quant.sqlit
 # DEMO MODE
 # ─────────────────────────────────────────────
 #
-# The app has no authentication, so on a public URL every visitor would be
-# spending the owner's resources: ingestion fires hundreds of rate-limited SEC
-# and Yahoo requests under the owner's SEC_USER_AGENT, the report builder can
-# send mail through the owner's SMTP account to any address typed into the
-# form, and each AI panel bills the owner's API key.
+# A public demo runs without the login (QUANT_PASSWORD_HASH unset), so every
+# visitor would be spending the owner's resources: ingestion fires hundreds
+# of rate-limited SEC and Yahoo requests under the owner's SEC_USER_AGENT, the
+# report builder can send mail through the owner's SMTP account to any
+# address typed into the form, and each AI panel bills the owner's API key.
 #
-# DEMO_MODE closes those four surfaces and leaves everything that only reads
-# the database untouched, so a published demo stays useful without being an
-# open wallet. See README for what the demo can and cannot do.
+# DEMO_MODE closes those surfaces, keeps the shared portfolio and watch list
+# read-only, and leaves everything that only reads the database untouched, so
+# a published demo stays useful without being an open wallet. See
+# deploy/README.md for what the demo can and cannot do.
 
 DEMO_MODE = os.environ.get('DEMO_MODE', '').strip().lower() in ('1', 'true', 'yes')
 
@@ -247,6 +248,10 @@ MIN_MARKET_CAP = 300_000_000     # USD
 MIN_DOLLAR_ADV = 1_000_000       # USD, 20-day average
 MIN_PRICE = 3.0                  # USD, avoids sub-penny microstructure
 ADV_WINDOW = 20
+# A name with no bar in this many sessions up to the screen date has stopped
+# trading (acquired, delisted, halted); forward-filled, its last close would
+# keep being scored as if current.
+PRICE_STALE_SESSIONS = 3
 
 
 # ─────────────────────────────────────────────

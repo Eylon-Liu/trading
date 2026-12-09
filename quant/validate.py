@@ -136,6 +136,113 @@ def check_price_sanity() -> list[Finding]:
     return out
 
 
+def check_price_freshness() -> list[Finding]:
+    """Names still being priced whose newest bar misses the last session."""
+    from core import market_calendar as MC
+    target = MC.last_completed_session()
+    df = db.read_sql(
+        "SELECT ticker, MAX(date) AS last FROM prices WHERE date >= :since "
+        "AND ticker NOT LIKE '^%' GROUP BY ticker HAVING MAX(date) < :t "
+        "ORDER BY last, ticker",
+        {'since': str(target - timedelta(days=14)), 't': str(target)},
+        parse_dates=['last'])
+    if df.empty:
+        return []
+    return [Finding(
+        'prices behind the last session', 'warning', len(df),
+        f'{len(df)} name(s) priced in the last two weeks have no bar for '
+        f'{target}. A provider gap is refetched on the next ingest; a name '
+        f'that stopped trading is left out of screens after '
+        f'a few sessions.',
+        [(r.ticker, str(r.last.date())) for r in df.head(8).itertuples()])]
+
+
+def check_price_cadence() -> list[Finding]:
+    """
+    Bars that cannot be daily: dated on a day with no session, spaced a month
+    apart, or carrying a month's volume on the 1st. All three are what a
+    monthly series stored as daily looks like.
+    """
+    from core import market_calendar as MC
+    out = []
+    days = db.read_sql('SELECT date, COUNT(*) AS n FROM prices GROUP BY date',
+                       parse_dates=['date'])
+    closed = days[~days['date'].dt.date.map(MC.is_trading_day)]
+    if not closed.empty:
+        out.append(Finding(
+            'bars on days without a session', 'error', int(closed['n'].sum()),
+            'Daily bars dated on weekends or exchange holidays — a monthly or '
+            'mis-dated series stored as daily.',
+            [(str(r.date.date()), f'{r.n} bars') for r in closed.tail(6).itertuples()]))
+    sparse = db.read_sql("""
+        SELECT ticker, date, gap FROM (
+            SELECT ticker, date, julianday(date) - julianday(
+                LAG(date) OVER (PARTITION BY ticker ORDER BY date)) AS gap
+            FROM prices WHERE ticker NOT LIKE '^%')
+        WHERE gap >= 27""")
+    if not sparse.empty:
+        per = sparse.groupby('ticker').size().sort_values(ascending=False)
+        out.append(Finding(
+            'monthly-spaced bars', 'warning', len(sparse),
+            f'{len(sparse)} bar(s) follow a gap of four weeks or more. A run '
+            f'of them is a monthly series; a single one after years of '
+            f'nothing is usually another listing that reused the symbol.',
+            [(t, f'{n} gaps') for t, n in per.head(6).items()]))
+    # A monthly bar written over the 1st's daily bar spans the whole month:
+    # its high and low are the month's extremes and its volume is the
+    # month's total. Volume alone is not enough — IPOs, index adds, mergers
+    # and earnings gaps that land on the 1st carry six times normal volume
+    # too, and fifteen of them were flagged once the real ones were gone.
+    monthly = db.read_sql("""
+        WITH firsts AS (
+            SELECT ticker, date, high, low, volume, substr(date, 1, 7) AS m
+            FROM prices
+            WHERE strftime('%d', date) = '01' AND ticker NOT LIKE '^%'),
+        rest AS (
+            SELECT p.ticker, substr(p.date, 1, 7) AS m, MAX(p.high) AS hi,
+                   MIN(p.low) AS lo, SUM(p.volume) AS vol, COUNT(*) AS n
+            FROM prices p JOIN (SELECT DISTINCT ticker, m FROM firsts) f
+              ON f.ticker = p.ticker AND f.m = substr(p.date, 1, 7)
+            WHERE strftime('%d', p.date) <> '01'
+            GROUP BY p.ticker, substr(p.date, 1, 7))
+        SELECT f.ticker, f.date FROM firsts f
+        JOIN rest r ON r.ticker = f.ticker AND r.m = f.m
+        WHERE r.n >= 5 AND f.high >= r.hi AND f.low <= r.lo
+          AND f.volume > 0 AND f.volume >= 0.5 * r.vol""")
+    if not monthly.empty:
+        out.append(Finding(
+            'monthly bar on the 1st', 'error', len(monthly),
+            f'{len(monthly)} bar(s) on the 1st of a month span the whole '
+            f'month\'s range and carry its volume — a monthly bar written '
+            f'over a daily one.',
+            [(r.ticker, str(r.date)[:10]) for r in monthly.tail(6).itertuples()]))
+    return out
+
+
+# FRED publishes daily series a business day or two late; past this the
+# series has stopped updating rather than lagging.
+MACRO_MAX_LAG_DAYS = 7
+
+
+def check_macro_freshness(as_of: date | None = None) -> list[Finding]:
+    """FRED series whose newest observation is too old to be a publication lag."""
+    as_of = as_of or date.today()
+    df = db.read_sql('SELECT series_id, MAX(date) AS last FROM macro '
+                     'GROUP BY series_id', parse_dates=['last'])
+    if df.empty:
+        return []
+    age = (pd.Timestamp(as_of) - df['last']).dt.days
+    stale = df[age > MACRO_MAX_LAG_DAYS]
+    if stale.empty:
+        return []
+    return [Finding(
+        'stale macro series', 'warning', len(stale),
+        f'{len(stale)} FRED series have no observation in the last '
+        f'{MACRO_MAX_LAG_DAYS} days; the regime flags built on them are out '
+        f'of date.',
+        [(r.series_id, str(r.last.date())) for r in stale.itertuples()])]
+
+
 def check_filing_dates() -> list[Finding]:
     """A fact filed before the period it reports on is impossible."""
     bad = db.read_sql(
@@ -706,9 +813,10 @@ def run_all(factors: pd.DataFrame | None = None,
             as_of: date | None = None) -> list[Finding]:
     """Every check. Store-level ones always run; factor ones need a frame."""
     findings: list[Finding] = []
-    for check in (check_price_sanity, check_filing_dates, check_split_coverage,
-                  check_split_events, check_ticker_lineage,
-                  check_index_duplicates):
+    for check in (check_price_sanity, check_price_freshness,
+                  check_price_cadence, check_macro_freshness, check_filing_dates,
+                  check_split_coverage, check_split_events,
+                  check_ticker_lineage, check_index_duplicates):
         try:
             findings += check()
         except Exception as exc:                   # noqa: BLE001

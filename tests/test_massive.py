@@ -77,14 +77,16 @@ def test_chart_bars_survive_a_failed_yfinance_and_the_cache_is_dropped(monkeypat
     chart = _bars(days[:-1], [10.0, 11.0, 12.0])     # target bar missing
     monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'stub': 1})
     monkeypatch.setattr(yahoo, '_parse_chart', lambda p, t: chart.copy())
-    monkeypatch.setattr(yahoo, '_fetch_yfinance', lambda t, p: pd.DataFrame())
+    monkeypatch.setattr(yahoo, '_yfinance_history', lambda t, p: pd.DataFrame())
     dropped = []
     monkeypatch.setattr(http, 'invalidate',
-                        lambda url, params, category: dropped.append(url))
+                        lambda url, params, category: dropped.append(params))
 
     out = yahoo._fetch_chart('TEST', '5d', target=target)
     assert list(out['close']) == [10.0, 11.0, 12.0]
-    assert dropped, 'an incomplete payload must not stay cached'
+    # Both the multi-day answer and the one-day answer lacked the target.
+    assert [p.get('range') for p in dropped] == ['5d', '1d'], \
+        'an incomplete payload must not stay cached'
 
 
 def test_the_later_answer_wins(monkeypatch):
@@ -93,7 +95,7 @@ def test_the_later_answer_wins(monkeypatch):
     monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'stub': 1})
     monkeypatch.setattr(yahoo, '_parse_chart',
                         lambda p, t: _bars(days[:-1], [1.0, 2.0, 3.0]))
-    monkeypatch.setattr(yahoo, '_fetch_yfinance',
+    monkeypatch.setattr(yahoo, '_yfinance_history',
                         lambda t, p: _bars(days, [1.0, 2.0, 3.0, 4.0]))
     monkeypatch.setattr(http, 'invalidate', lambda *a, **k: None)
     assert yahoo._fetch_chart('TEST', '5d', target=target)['close'].iloc[-1] == 4.0
@@ -164,6 +166,45 @@ def test_a_split_sized_jump_is_not_filled(fresh_db, stuck_yahoo, monkeypatch):
 
     hi = fresh_db.read_sql('SELECT MAX(date) AS hi FROM prices')['hi'].iloc[0]
     assert pd.to_datetime(hi).date() < target
+    assert not _errors(fresh_db).empty
+
+
+def test_a_two_for_one_split_is_not_filled(fresh_db, stuck_yahoo, monkeypatch):
+    """Massive's bars are split-adjusted: a 2-for-1 split the store has not
+    been restated for reads as a -50% day, which a 50% bound let through."""
+    target, days = stuck_yahoo
+    fresh_db.upsert(fresh_db.prices,
+                    yahoo._to_rows(_bars(days[:-2], [100.0] * 4), 'TEST'))
+    _massive_serves(monkeypatch, _bars([target], [50.5], ticker='TEST'))
+
+    yahoo.update_prices(['TEST'])
+
+    hi = fresh_db.read_sql('SELECT MAX(date) AS hi FROM prices')['hi'].iloc[0]
+    assert pd.to_datetime(hi).date() < target
+
+
+def test_a_history_kept_on_its_old_basis_is_not_extended(fresh_db, monkeypatch):
+    """Yahoo re-based the history (a dividend) but the full refetch failed,
+    so the stored bars stay on the old basis. Appending bars on the new one
+    would mix the two, which is what keeping the stored bars avoids."""
+    target = MC.last_completed_session()
+    days = _sessions(target, 6)
+    fresh_db.upsert(fresh_db.prices,
+                    yahoo._to_rows(_bars(days[:-2], [100.0] * 4), 'TEST'))
+
+    def fetch(ticker, period='10y', ttl=None, target=None, start=None):
+        if start is not None:                       # the full refetch fails
+            return pd.DataFrame()
+        # Same closes, adj_close moved by a dividend; target still missing.
+        return _bars(days[:-1], [100.0] * 5, adj=[99.0] * 5, ticker=ticker)
+
+    monkeypatch.setattr(yahoo, '_fetch_chart', fetch)
+    # Massive has both missing sessions, close to the stored close.
+    _massive_serves(monkeypatch, _bars(days[-2:], [101.0] * 2, ticker='TEST'))
+
+    yahoo.update_prices(['TEST'])
+
+    assert _stored_dates(fresh_db) == days[:-2]
     assert not _errors(fresh_db).empty
 
 

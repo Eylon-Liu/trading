@@ -146,11 +146,13 @@ def cik_lineage(ticker: str) -> list[str]:
     if primary:
         ciks.append(primary)
 
+    # EDGAR answers HTTP 400 unless `count` is one of 10, 20, ... 100, 500;
+    # `count=1` was accepted until late November 2026, then failed every call.
     atom = http.fetch_text(
         'https://www.sec.gov/cgi-bin/browse-edgar', category='lineage',
         ttl=60 * 60 * 24 * 90,
         params={'action': 'getcompany', 'CIK': key, 'type': '10-K',
-                'dateb': '', 'owner': 'include', 'count': '1', 'output': 'atom'},
+                'dateb': '', 'owner': 'include', 'count': '10', 'output': 'atom'},
     )
     if atom:
         for found in _CIK_RE.findall(atom):

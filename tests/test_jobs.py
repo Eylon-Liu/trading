@@ -131,3 +131,17 @@ def test_demo_mode_refuses_every_job(monkeypatch):
         with pytest.raises(RuntimeError, match='demo'):
             jobs.start(key)
     assert jobs.current() is None
+
+
+def test_demo_mode_keeps_the_portfolio_read_only(monkeypatch):
+    """The demo serves one shared database; a visitor's edit is everyone's."""
+    import config
+    from quant import portfolio as PF
+    from ui.pages import portfolio as page
+    monkeypatch.setattr(config, 'DEMO_MODE', True)
+    for name in ('add_lot', 'close', 'set_levels', 'watch_add', 'watch_remove'):
+        monkeypatch.setattr(PF, name, lambda *a, **k: pytest.fail('wrote'))
+    act = getattr(page._act, '__wrapped__', page._act)
+    msg, _version = act(1, None, None, None, None, 'AAPL', 1, 100, None, None,
+                        None, None, None, None, None, None, None, 0)
+    assert 'read-only' in msg
