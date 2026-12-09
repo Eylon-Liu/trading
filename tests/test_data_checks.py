@@ -174,6 +174,59 @@ def test_a_fund_still_using_the_old_name_matches(fresh_db, monkeypatch):
     assert M._normalize_company('Old Shell Co') not in name_map, 'not listed'
 
 
+def test_a_former_name_does_not_take_a_current_companys_key(fresh_db, monkeypatch):
+    """Citigroup was once Travelers Group: SPY's Travelers line was stored as C."""
+    M = _exchange_file(monkeypatch, [[831001, 'CITIGROUP INC', 'C', 'NYSE'],
+                                     [86312, 'TRAVELERS COMPANIES, INC.', 'TRV', 'NYSE']])
+    fresh_db.upsert(fresh_db.securities, [
+        {'ticker': 'C', 'cik': '831001', 'former_names': 'TRAVELERS GROUP INC'}])
+    name_map = M._cusip_to_ticker_map()
+    assert name_map[M._normalize_company('Travelers Cos Inc/The')] == 'TRV'
+    assert name_map[M._normalize_company('Citigroup Inc')] == 'C'
+
+
+def _snapshot(db, index, as_of, tickers, source):
+    db.upsert(db.index_members, [{
+        'index_symbol': index, 'ticker': t, 'as_of': pd.Timestamp(as_of).date(),
+        'source': source, 'confidence': 1.0 if source == 'nport' else 0.9,
+        'weight': None} for t in tickers])
+
+
+def test_membership_comes_from_the_revisions_not_a_newer_filing(fresh_db):
+    """SPY's 2026-11-25 filing (holdings at 09-30) replaced the 11-05 list."""
+    from data import members as M
+    _snapshot(fresh_db, 'SPY', '2026-11-05', ['AAPL', 'MCD', 'VYLR'], 'wiki_revision')
+    _snapshot(fresh_db, 'SPY', '2026-11-25', ['AAPL', 'CTVA'], 'nport')
+    assert M.members_asof('SPY', '2026-12-08') == ['AAPL', 'MCD', 'VYLR']
+    assert M.members_asof('SPY', '2026-12-08', source='nport') == ['AAPL', 'CTVA']
+
+
+def test_audit_flags_an_index_that_resolves_short(fresh_db):
+    """From 2026-12-05 the S&P 500 resolved to 479 names."""
+    _snapshot(fresh_db, 'SPY', '2026-11-05', [f'T{i:03d}' for i in range(479)],
+              'wiki_revision')
+    _snapshot(fresh_db, 'DIA', '2026-08-10', [f'D{i:02d}' for i in range(30)],
+              'wiki_revision')
+    [f] = V.check_index_resolution(date(2026, 12, 8))
+    assert f.check == 'index resolves to the wrong size'
+    assert f.examples == [('SPY', '479 names, expected 495–510')]
+
+
+def test_audit_flags_a_filing_whose_names_do_not_match(fresh_db):
+    fresh_db.upsert(fresh_db.index_members, [{
+        'index_symbol': 'SPY', 'ticker': t, 'as_of': date(2026, 11, 25),
+        'source': 'nport', 'confidence': 1.0, 'weight': w}
+        for t, w in [('AAPL', 60.0), ('MSFT', 38.0)]])
+    found = {f.check: f for f in V.check_index_resolution(date(2026, 12, 8))}
+    assert found['filed holdings unmatched'].examples[0][0] == 'SPY'
+
+
+def test_an_index_with_only_filings_is_still_resolved(fresh_db):
+    from data import members as M
+    _snapshot(fresh_db, 'QQQ', '2026-08-28', ['AAPL', 'MSFT'], 'nport')
+    assert M.members_asof('QQQ', '2026-12-08') == ['AAPL', 'MSFT']
+
+
 _NPORT = """<edgarSubmission xmlns="http://www.sec.gov/edgar/nport"><formData>
 <invstOrSecs>
 <invstOrSec><name>Alphabet Inc</name><assetCat>EC</assetCat><pctVal>2.59</pctVal></invstOrSec>
@@ -380,6 +433,55 @@ def test_audit_ignores_a_real_event_that_falls_on_the_1st(fresh_db):
     # Marriott deal) is its own month's high and low, trivially.
     _month(fresh_db, 'DEAD', volume=0.0, spread=0)
     assert 'monthly bar on the 1st' not in {f.check for f in V.check_price_cadence()}
+
+
+def _member_series(db, ticker, closes, volume=1e6, start='2025-03-03'):
+    """A SPY member across the whole series, one bar per session."""
+    from core import market_calendar as MC
+    days = [d for d in pd.date_range(start, periods=len(closes) * 2).date
+            if MC.is_trading_day(d)][:len(closes)]
+    db.upsert(db.index_members, [{
+        'index_symbol': 'SPY', 'ticker': ticker, 'as_of': d, 'source': 'nport',
+        'confidence': 1.0, 'weight': 0.001} for d in (days[0], days[-1])])
+    db.upsert(db.prices, [{
+        'ticker': ticker, 'date': d, 'open': c, 'high': c, 'low': c, 'close': c,
+        'adj_close': c, 'volume': volume} for d, c in zip(days, closes)])
+    return days
+
+
+def test_audit_flags_a_split_left_unrestated(fresh_db):
+    """AVB: a 2.793 split restated for the month before it and no further."""
+    days = _member_series(fresh_db, 'AVB', [195.0] * 20 + [195 / 2.793] * 20)
+    fresh_db.upsert(fresh_db.splits, [
+        {'ticker': 'AVB', 'date': days[30], 'ratio': 2.793}])
+    found = {f.check: f for f in V.check_price_basis()}
+    assert found['split left unrestated'].examples[0][0] == 'AVB'
+    assert str(days[20]) in found['split left unrestated'].examples[0][1]
+
+
+def test_a_restated_split_and_a_real_crash_pass(fresh_db):
+    days = _member_series(fresh_db, 'SPLT', [70.0] * 40)        # fully restated
+    fresh_db.upsert(fresh_db.splits, [
+        {'ticker': 'SPLT', 'date': days[30], 'ratio': 2.793}])
+    # An earnings collapse that stays collapsed: no split, no reversal.
+    _member_series(fresh_db, 'CRSH', [100.0] * 20 + [54.0] * 20)
+    assert V.check_price_basis() == []
+
+
+def test_audit_flags_a_one_bar_spike(fresh_db):
+    _member_series(fresh_db, 'SPKE', [65.0] * 10 + [184.0] + [64.0] * 10)
+    # FOSL 2020-06-08: +54% in a squeeze and most of it gone the next day.
+    _member_series(fresh_db, 'FOSL', [5.25] * 10 + [8.10] + [5.03] * 10)
+    found = {f.check: f for f in V.check_price_basis()}
+    assert [e[0] for e in found['one-bar price spike'].examples] == ['SPKE']
+
+
+def test_audit_flags_a_member_priced_by_another_security(fresh_db):
+    """PARA: Yahoo's symbol now quotes a $100,000 instrument trading 5 a day."""
+    _member_series(fresh_db, 'PARA', [98_000.0] * 30, volume=5)
+    _member_series(fresh_db, 'AAPL', [190.0] * 30)
+    [f] = V.check_member_prices()
+    assert [e[0] for e in f.examples] == ['PARA']
 
 
 def test_audit_flags_a_macro_series_that_stopped(fresh_db):

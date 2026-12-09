@@ -36,6 +36,18 @@ def test_normalize_ticker_rejects_non_tickers():
     ('Air Products & Chemicals, Inc.', 'Air Products and Chemicals Inc'),
     ('BANK OF AMERICA CORP /DE/', 'Bank of America Corp'),
     ('CDW Corp', 'CDW Corp/DE'),
+    # Every one of these left an S&P 500 member out of an N-PORT snapshot.
+    ("MCDONALDS CORP", "McDonald's Corp"),
+    ('TJX COMPANIES INC /DE/', 'TJX Cos Inc/The'),
+    ('VERTEX PHARMACEUTICALS INC / MA', 'Vertex Pharmaceuticals Inc'),
+    ('US BANCORP DE', 'US Bancorp'),
+    ('W.W. GRAINGER, INC.', 'WW Grainger Inc'),
+    ('HORTON D R INC /DE/', 'DR Horton Inc'),
+    ('HUNT J B TRANSPORT SERVICES INC', 'JB Hunt Transport Services Inc'),
+    ('C. H. ROBINSON WORLDWIDE, INC.', 'CH Robinson Worldwide Inc'),
+    ('CRH PUBLIC LTD CO', 'CRH PLC'),
+    ('NXP Semiconductors N.V.', 'NXP Semiconductors NV'),
+    ('TRAVELERS COMPANIES, INC.', 'Travelers Cos Inc/The'),
 ])
 def test_company_name_keys_reconcile(a, b):
     """
@@ -48,6 +60,8 @@ def test_company_name_keys_reconcile(a, b):
 
 def test_company_key_does_not_collapse_distinct_firms():
     assert _normalize_company('Apple Inc') != _normalize_company('Applied Materials Inc')
+    assert _normalize_company('Public Storage') != _normalize_company('Storage Inc')
+    assert _normalize_company('Moodys Corp') != _normalize_company('Moody National Corp')
 
 
 def test_holdings_never_map_to_an_otc_ticker(monkeypatch):

@@ -219,6 +219,33 @@ def test_a_reused_symbol_is_not_appended_to_the_old_company(fresh_db, fake_provi
     assert 'symbol reused' in err['last_error'].iloc[-1]
 
 
+def test_a_delisted_names_leftover_quote_is_not_written(fresh_db, fake_provider):
+    """AVB, gone after 2026-08-24, came back as one stale pre-split bar."""
+    responses, _calls = fake_provider
+    days = _sessions(MC.last_completed_session() - timedelta(days=20), 8)
+    fresh_db.upsert(fresh_db.prices, yahoo._to_rows(_bars(days, [65.0] * 8), 'TEST'))
+    responses[('TEST', yahoo._period_for(days[-1], '10y'))] = \
+        _bars([days[3]], [184.06])
+
+    yahoo.update_prices(['TEST'])
+    px = fresh_db.read_sql('SELECT close FROM prices')
+    assert set(px['close']) == {65.0}
+    err = fresh_db.read_sql("SELECT last_error FROM ingest_log "
+                            "WHERE source='prices' AND key='TEST'")
+    assert 'delisted' in err['last_error'].iloc[-1]
+
+
+def test_a_symbol_given_to_another_security_is_never_fetched(fresh_db, fake_provider,
+                                                             monkeypatch):
+    """PARA: Yahoo's symbol now quotes an unrelated $100,000 instrument."""
+    import config
+    responses, calls = fake_provider
+    monkeypatch.setattr(config, 'REUSED_SYMBOLS', {'PARA': 'another security'})
+    yahoo.update_prices(['PARA'])
+    assert calls == []
+    assert fresh_db.read_sql('SELECT COUNT(*) AS n FROM prices')['n'].iloc[0] == 0
+
+
 # ── basis changes ────────────────────────────────────────────────
 
 def test_split_is_detected_as_a_basis_change():
