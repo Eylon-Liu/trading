@@ -95,3 +95,10 @@ def test_two_daily_runs_send_one_email(lockdir, monkeypatch):
     for t in runs:
         t.join(10)
     assert sent == ['quick']
+
+
+def test_tests_never_take_the_live_routine_lock():
+    """The suite once waited three hours behind the real 23:00 job."""
+    import config
+    live = (config.ROOT / 'db').resolve()
+    assert live not in runlock.lock_path().resolve().parents

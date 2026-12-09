@@ -145,3 +145,73 @@ def test_demo_mode_keeps_the_portfolio_read_only(monkeypatch):
     msg, _version = act(1, None, None, None, None, 'AAPL', 1, 100, None, None,
                         None, None, None, None, None, None, None, 0)
     assert 'read-only' in msg
+
+
+# ── the evening backup run redoes only what is missing ───────────
+
+def _complete_session(db, tickers, keys):
+    import pandas as pd
+    from core import market_calendar as MC
+    from data.universe import parse_spec
+    session = MC.last_completed_session()
+    spec = parse_spec('SPY')
+    db.upsert(db.index_members, [{
+        'index_symbol': 'SPY', 'ticker': t, 'as_of': session - pd.Timedelta(days=30),
+        'source': 'wiki_revision', 'confidence': 0.9, 'weight': None} for t in tickers])
+    db.upsert(db.prices, [{
+        'ticker': t, 'date': session, 'open': 10.0, 'high': 10.0, 'low': 10.0,
+        'close': 10.0, 'adj_close': 10.0, 'volume': 1e6} for t in tickers])
+    db.upsert(db.runs, [{
+        'run_id': f'r-{k}', 'as_of': session, 'strategy': k,
+        'universe_spec_json': spec.to_json(), 'universe_tickers': ','.join(tickers),
+        'params_json': '{}', 'universe_n': len(tickers)} for k in keys])
+    return session, spec
+
+
+def test_the_backup_run_does_nothing_after_a_complete_run(fresh_db):
+    import cli
+    keys = cli._all_strategy_keys()
+    session, spec = _complete_session(fresh_db, ['AAA', 'BBB'], keys)
+    assert cli._backup_plan('SPY', spec, session, [], []) is None
+
+
+def test_the_backup_run_fetches_only_missing_bars(fresh_db):
+    import cli
+    from core import market_calendar as MC
+    keys = cli._all_strategy_keys()
+    session, spec = _complete_session(fresh_db, ['AAA', 'BBB'], keys)
+    fresh_db.execute("DELETE FROM prices WHERE ticker = 'BBB'")
+    fresh_db.upsert(fresh_db.prices, [{
+        'ticker': 'BBB', 'date': MC.previous_trading_day(session), 'open': 10.0,
+        'high': 10.0, 'low': 10.0, 'close': 10.0, 'adj_close': 10.0, 'volume': 1e6}])
+    sources, why = cli._backup_plan('SPY', spec, session, [], [])
+    assert sources == ['prices'] and 'BBB' in why
+
+
+def test_the_backup_run_redoes_everything_when_screens_are_missing(fresh_db):
+    import cli
+    keys = cli._all_strategy_keys()
+    session, spec = _complete_session(fresh_db, ['AAA', 'BBB'], keys[:-1])
+    sources, why = cli._backup_plan('SPY', spec, session, [], [])
+    assert sources is None and f'1 of {len(keys)}' in why
+
+
+def test_a_complete_day_makes_the_backup_run_fetch_nothing(fresh_db, monkeypatch):
+    import cli
+    from data import sync
+    monkeypatch.setattr(cli, '_backup_plan', lambda *a: None)
+    monkeypatch.setattr(sync, 'sync', lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError('the backup run fetched after a complete run')))
+    monkeypatch.setattr(cli, '_all_strategy_keys', lambda: (_ for _ in ()).throw(
+        AssertionError('the backup run screened after a complete run')))
+    args = cli.build_parser().parse_args(
+        ['daily', '--mode', 'full', '--no-email', '--backup', '--if-needed',
+         '--date', '2026-12-08'])
+    assert cli._daily(args) == 0
+
+
+def test_the_scheduled_evening_run_is_a_backup():
+    import cli
+    [evening] = [a for name, _t, _d, a in cli.SCHEDULE if name == 'evening']
+    assert '--if-needed' in evening and '--no-email' in evening
+    cli.build_parser().parse_args(list(evening))

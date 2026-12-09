@@ -454,6 +454,26 @@ def _daily(args) -> int:
 
     sources = _daily_sources(kind, args.mode)
 
+    # The evening run is a backup: it redoes only what the 18:30 run left
+    # missing, and nothing at all when that run was complete.
+    rescreen_only_if_changed = False
+    if args.if_needed:
+        if kind == 'news':
+            print('✓ market closed — nothing for the backup run to redo')
+            return 0
+        plan = _backup_plan(index, spec, session, watch, held)
+        if plan is None:
+            print(f'✓ every name has a bar for {session} and every strategy a '
+                  f'screen — nothing for the backup run to redo')
+            return 0
+        sources, why = plan
+        print(f'▸ backup run: {why}')
+        if sources is not None:
+            # A price gap: fetch the missing bars (Massive fills what Yahoo
+            # still lacks) and rescreen only if something was written.
+            args.no_llm = True
+            rescreen_only_if_changed = True
+
     if args.dry_run:
         print(f'  dry run: would ingest {sources or "all sources"}, '
               f'{"skip screens" if kind == "news" else f"screen as of {session}"}, '
@@ -475,9 +495,15 @@ def _daily(args) -> int:
             rep = sync.sync(tickers, index=index, sources=sources,
                             progress=lambda m: print(f'  ▸ {m}'))
             print(f'  {rep.summary()}')
+            if rescreen_only_if_changed and not rep.changed:
+                print('  the backup fetch found nothing new — screens left '
+                      'as they were')
+                args.skip_screens = True
         except Exception as exc:                   # noqa: BLE001
             print(f'⚠️  ingest failed ({type(exc).__name__}: {exc}) — '
                   f'continuing with stored data')
+            if rescreen_only_if_changed:
+                args.skip_screens = True
 
     # ── 1b. AI earnings reviews of new results filings ───────────
     if not args.no_llm:
@@ -1041,12 +1067,43 @@ def _daily_sources(kind: str, mode: str) -> list[str] | None:
     return ['prices', 'news', 'policy', 'macro', 'earnings', 'filings']
 
 
-# The daily email runs at 17:00 ET (after the close) in full mode; a backup
-# run at 23:00 re-ingests and snapshots without emailing.
+def _backup_plan(index: str, spec, session: date,
+                 watch: list[str], held: list[str]):
+    """
+    What the evening backup run has to redo, or None when nothing.
+
+    Returns (sources, reason): sources None means the 18:30 run did not
+    screen the session and everything is redone; ['prices'] means only bars
+    are missing. The backup used to redo everything every night whatever the
+    18:30 run had done: on 2026-12-07 that was 11,575 news articles, every
+    split and Form 4 refetched, to add one price bar.
+    """
+    from data import members, sync
+    keys = _all_strategy_keys()
+    have = db.read_sql(
+        'SELECT DISTINCT strategy FROM runs WHERE as_of = :d '
+        'AND universe_spec_json = :s', {'d': str(session), 's': spec.to_json()})
+    unscreened = [k for k in keys if k not in set(have['strategy'])]
+    if unscreened:
+        return None, (f'{len(unscreened)} of {len(keys)} strategies have no '
+                      f'screen for {session} — redoing the whole run')
+    try:
+        tickers = members.latest_members(index)
+    except Exception:                              # noqa: BLE001
+        tickers = []
+    gap = sync.price_gap(sorted(set(tickers) | set(watch) | set(held)))
+    if gap:
+        return ['prices'], (f'{len(gap)} name(s) have no bar for {session}: '
+                            f'{", ".join(gap[:10])}' + (' …' if len(gap) > 10 else ''))
+    return None
+
+
+# The daily email runs at 18:30 ET (after the close) in full mode. The 23:00
+# run is a backup: it redoes only what the 18:30 run left missing.
 SCHEDULE = (
     ('morning', 'QUANT_MORNING_TIME', tuple(range(7)), ('daily', '--mode', 'full')),
     ('evening', 'QUANT_EVENING_TIME', tuple(range(5)),
-     ('daily', '--mode', 'full', '--no-email', '--backup')),
+     ('daily', '--mode', 'full', '--no-email', '--backup', '--if-needed')),
 )
 CATCH_UP_HOURS = 3
 
@@ -1221,6 +1278,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help='back up the database afterwards (compressed; keeps 3)')
     dly.add_argument('--no-llm', action='store_true',
                      help='skip the AI earnings reviews this run')
+    dly.add_argument('--if-needed', action='store_true',
+                     help='backup run: redo only what the last run left '
+                          'missing (bars or screens for the session); '
+                          'do nothing when it was complete')
     dly.add_argument('--dry-run', action='store_true',
                      help='print what would happen and exit')
     dly.set_defaults(func=cmd_daily)

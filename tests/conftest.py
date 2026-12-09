@@ -36,6 +36,18 @@ def _session_schema():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _private_db_dir(tmp_path_factory, monkeypatch):
+    """
+    The run lock (and backups) live in config.DB_DIR. Left pointing at db/,
+    a test that runs `daily` took the live routine lock: on 2026-12-09 the
+    suite sat waiting behind the real 23:00 job, and a test holding the lock
+    would equally have made a real job wait.
+    """
+    import config
+    monkeypatch.setattr(config, 'DB_DIR', tmp_path_factory.mktemp('db_dir'))
+
+
 @pytest.fixture
 def fresh_db(tmp_path, monkeypatch):
     """An empty database for one test, with the full schema."""
