@@ -205,7 +205,7 @@ def test_a_complete_day_makes_the_backup_run_fetch_nothing(fresh_db, monkeypatch
     monkeypatch.setattr(cli, '_all_strategy_keys', lambda: (_ for _ in ()).throw(
         AssertionError('the backup run screened after a complete run')))
     args = cli.build_parser().parse_args(
-        ['daily', '--mode', 'full', '--no-email', '--backup', '--if-needed',
+        ['daily', '--mode', 'full', '--no-email', '--if-needed',
          '--date', '2026-12-08'])
     assert cli._daily(args) == 0
 
@@ -215,3 +215,10 @@ def test_the_scheduled_evening_run_is_a_backup():
     [evening] = [a for name, _t, _d, a in cli.SCHEDULE if name == 'evening']
     assert '--if-needed' in evening and '--no-email' in evening
     cli.build_parser().parse_args(list(evening))
+
+
+def test_no_scheduled_run_copies_the_database():
+    """Each copy is ~570 MB; the owner wants them made by hand only."""
+    import cli
+    for name, _t, _d, argv in cli.SCHEDULE:
+        assert not cli.build_parser().parse_args(list(argv)).backup, name

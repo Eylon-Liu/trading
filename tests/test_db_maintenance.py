@@ -273,6 +273,39 @@ def test_housekeeping_runs_every_step_and_survives_one_failing(fresh_db, tmp_pat
     assert 'usage' in out and said and said[0].startswith('🧹 storage')
 
 
+def test_routine_housekeeping_compacts_without_a_backup(fresh_db, tmp_path, monkeypatch):
+    """The daily run calls housekeeping() bare; free pages must still go back."""
+    import config
+    monkeypatch.setattr(config, 'CACHE_DIR', tmp_path / 'cache')
+    monkeypatch.setattr(M, 'BACKUP_DIR', tmp_path / 'backups')
+    monkeypatch.setattr(M, 'reclaimable_mb', lambda: 467.0)
+    monkeypatch.setattr(M, 'usage', lambda: {'database': 2172.0, 'total': 2172.0})
+    calls = []
+    monkeypatch.setattr(M, 'optimize', lambda vacuum=False: calls.append(vacuum))
+    out = M.housekeeping()
+    assert calls == [True] and out['vacuumed_mb'] == 467.0
+    assert not (tmp_path / 'backups').exists()
+
+
+def test_vacuum_gives_the_space_back_to_the_disk(fresh_db):
+    """In WAL mode a VACUUM parks a full copy in -wal until a truncating checkpoint."""
+    import os
+    path = M.sqlite_path()
+    with fresh_db.get_engine().begin() as conn:
+        conn.exec_driver_sql('CREATE TABLE filler (x BLOB)')
+        for _ in range(40):
+            conn.exec_driver_sql('INSERT INTO filler VALUES (?)', (os.urandom(100_000),))
+    M.optimize()
+    with fresh_db.get_engine().begin() as conn:
+        conn.exec_driver_sql('DELETE FROM filler')
+    M.optimize()
+    before = path.stat().st_size
+    M.optimize(vacuum=True)
+    wal = path.with_name(path.name + '-wal')
+    assert path.stat().st_size < before / 2
+    assert not wal.exists() or wal.stat().st_size < 100_000
+
+
 def test_integrity_check_on_a_healthy_store(fresh_db):
     assert M.integrity_check() == ['ok']
 

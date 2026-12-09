@@ -558,9 +558,11 @@ def _daily(args) -> int:
             print(f'⚠️  backup failed: {exc}')
 
     # Keep the footprint level: prune what the retention schedule says is
-    # past its use (config.RETENTION). The evening run may also compact.
+    # past its use (config.RETENTION), and compact the file once enough of
+    # it is free pages. Compacting used to ride on --backup, which no
+    # scheduled run reaches, so 467 MB of free pages sat in the file.
     try:
-        maintenance.housekeeping(vacuum=bool(args.backup), say=print)
+        maintenance.housekeeping(say=print)
     except Exception as exc:                       # noqa: BLE001
         print(f'⚠️  housekeeping failed: {exc}')
 
@@ -1099,11 +1101,13 @@ def _backup_plan(index: str, spec, session: date,
 
 
 # The daily email runs at 18:30 ET (after the close) in full mode. The 23:00
-# run is a backup: it redoes only what the 18:30 run left missing.
+# run is a backup: it redoes only what the 18:30 run left missing. Neither
+# copies the database: a compressed copy is ~570 MB and the owner does not
+# want them made on a schedule (`python cli.py db backup` makes one by hand).
 SCHEDULE = (
     ('morning', 'QUANT_MORNING_TIME', tuple(range(7)), ('daily', '--mode', 'full')),
     ('evening', 'QUANT_EVENING_TIME', tuple(range(5)),
-     ('daily', '--mode', 'full', '--no-email', '--backup', '--if-needed')),
+     ('daily', '--mode', 'full', '--no-email', '--if-needed')),
 )
 CATCH_UP_HOURS = 3
 
@@ -1275,7 +1279,8 @@ def build_parser() -> argparse.ArgumentParser:
     dly.add_argument('--skip-ingest', action='store_true')
     dly.add_argument('--skip-screens', action='store_true')
     dly.add_argument('--backup', action='store_true',
-                     help='back up the database afterwards (compressed; keeps 3)')
+                     help='back up the database afterwards (compressed, ~570 MB '
+                          'each; keeps 3). Not used by the scheduled runs')
     dly.add_argument('--no-llm', action='store_true',
                      help='skip the AI earnings reviews this run')
     dly.add_argument('--if-needed', action='store_true',

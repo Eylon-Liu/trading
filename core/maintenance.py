@@ -3,9 +3,10 @@ Database upkeep: backups, integrity checks and one-off clean-ups.
 
 The store is the one thing in this project that cannot be rebuilt for free —
 index-membership history, profile snapshots and news accumulate forward and
-can never be backfilled — so it is worth a nightly copy and an occasional
-check. Everything here is safe to run repeatedly; nothing deletes a row that
-any read path could still return.
+can never be backfilled. Copies are made by hand only (`db backup`): each is
+~570 MB compressed, and the owner chose disk space over a scheduled copy.
+Everything here is safe to run repeatedly; nothing deletes a row that any
+read path could still return.
 
     python cli.py db status
     python cli.py db backup
@@ -455,15 +456,18 @@ def reclaimable_mb() -> float:
     return round(free * size / 1e6, 1)
 
 
-def housekeeping(vacuum: bool = False, say=None) -> dict:
+def housekeeping(vacuum: bool = True, say=None) -> dict:
     """
     Keep disk use level. Run at the end of every routine; cheap when there
     is nothing to do. Each step is independent: one failing (a locked table,
     a read-only folder) is reported and the rest still run.
 
-    `vacuum=True` (the evening run) also rewrites the database file when a
-    worthwhile share of it is free pages, which is the only way SQLite gives
-    space back to the disk; deleted rows are otherwise reused in place.
+    It also rewrites the database file once a worthwhile share of it is free
+    pages (over 200 MB and over a fifth of the file), which is the only way
+    SQLite gives space back to the disk; deleted rows are otherwise reused in
+    place. That used to need vacuum=True, passed only with --backup, which no
+    scheduled run reaches: by 2026-12-09, 467 MB of the 2.2 GB file was free
+    pages. `vacuum=False` skips it.
     """
     from core import http
     keep = config.RETENTION
@@ -532,6 +536,11 @@ def optimize(vacuum: bool = False) -> None:
         try:
             dc.isolation_level = None
             dc.execute('VACUUM')
+            # In WAL mode the rewritten file goes through the WAL first, so
+            # until a truncating checkpoint the -wal file is as large as the
+            # compacted database: a VACUUM that frees 0.5 GB of a 2 GB file
+            # would leave the disk 1.2 GB fuller, not 0.5 GB emptier.
+            dc.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         finally:
             dc.isolation_level = previous
             raw.close()
