@@ -517,3 +517,47 @@ def test_lineage_asks_edgar_for_a_count_it_accepts(monkeypatch):
     sec.cik_lineage('ZZZZ')
     assert seen['count'] in {str(n) for n in (10, 20, 30, 40, 50, 60, 70, 80,
                                               90, 100, 500)}
+
+
+# ─────────────────────────────────────────────
+# PROVIDER PROFILES AND THE ENVIRONMENT
+# ─────────────────────────────────────────────
+
+def _profiles(db, day, tickers, pe=20.0):
+    db.upsert(db.profile_snapshots, [{
+        'ticker': t, 'snapshot_date': pd.Timestamp(day).date(),
+        'market_cap': 1e10, 'trailing_pe': pe, 'forward_pe': pe,
+        'beta': None if pe is None else 1.0} for t in tickers])
+
+
+def test_audit_flags_profiles_that_stopped(fresh_db):
+    """After 2026-11-06 only market-cap fills landed, with every field blank."""
+    names = [f'T{i:02d}' for i in range(40)]
+    _snapshot(fresh_db, 'SPY', '2026-08-01', names, 'wiki_revision')
+    _profiles(fresh_db, '2026-11-06', names)
+    for day in ('2026-12-03', '2026-12-07'):            # market-cap fills only
+        _profiles(fresh_db, day, names[:30], pe=None)
+    [f] = V.check_profile_freshness('SPY', date(2026, 12, 8))
+    assert f.check == 'provider profiles stopped'
+    assert f.examples == [('SPY', 'last covering snapshot 2026-11-06')]
+
+
+def test_a_recent_partial_snapshot_still_counts(fresh_db):
+    names = [f'T{i:02d}' for i in range(40)]
+    _snapshot(fresh_db, 'SPY', '2026-08-01', names, 'wiki_revision')
+    _profiles(fresh_db, '2026-11-30', names[:25])
+    assert V.check_profile_freshness('SPY', date(2026, 12, 8)) == []
+
+
+def test_audit_flags_a_package_older_than_required(tmp_path):
+    from importlib import metadata
+    req = tmp_path / 'requirements.txt'
+    pandas_now = metadata.version('pandas')
+    req.write_text('# providers\n'
+                   f'pandas>={pandas_now}      # met\n'
+                   'pandas>=999.0\n'
+                   'surely-not-a-real-package>=1.0\n'
+                   '# anthropic>=0.40.0  commented out: optional\n')
+    [f] = V.check_dependencies(req)
+    assert f.examples == [('pandas', f'{pandas_now} installed, needs >=999.0'),
+                          ('surely-not-a-real-package', 'not installed')]

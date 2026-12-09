@@ -13,6 +13,7 @@ the same tickers issues no network calls at all.
 from __future__ import annotations
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 
@@ -1032,18 +1033,38 @@ _INFO_FIELDS = {
 }
 
 
+class ProfilesRefused(RuntimeError):
+    """Yahoo answered the profile requests with nothing usable."""
+
+
+class _RateLimited(Exception):
+    pass
+
+
 def _fetch_info(ticker: str) -> dict | None:
     try:
         import yfinance as yf
         info = yf.Ticker(ticker).info or {}
         return info if info.get('symbol') or info.get('shortName') else None
     except Exception as exc:                      # noqa: BLE001
+        if type(exc).__name__ == 'YFRateLimitError' or 'Too Many Requests' in str(exc):
+            raise _RateLimited(str(exc)) from exc
         log.debug('info failed for %s: %s', ticker, exc)
         return None
 
 
 def update_profiles(tickers: list[str], snapshot_date: date | None = None) -> int:
-    """Snapshot provider metrics and refresh the securities table."""
+    """
+    Snapshot provider metrics and refresh the securities table.
+
+    Raises ProfilesRefused, after storing whatever did come back, when Yahoo
+    rate-limits the requests or answers none of them. After the 2026-11-06
+    snapshot every run stored nothing (HTTP 429 when checked on 2026-12-08)
+    and still logged a success with 0 rows, so the P/E columns sat empty for
+    a month with nothing reporting it. After the
+    first 429 the remaining tickers are not requested: the 429 applies to all
+    of them, and requesting them anyway only keeps the block in place.
+    """
     snapshot_date = snapshot_date or date.today()
     tickers = sorted({t for t in tickers if t})
     if not tickers:
@@ -1057,9 +1078,20 @@ def update_profiles(tickers: list[str], snapshot_date: date | None = None) -> in
         log.info('profiles: all %d already snapshotted for %s', len(tickers), snapshot_date)
         return 0
 
+    refused = threading.Event()
+
+    def fetch(ticker: str) -> dict | None:
+        if refused.is_set():
+            return None
+        try:
+            return _fetch_info(ticker)
+        except _RateLimited:
+            refused.set()
+            return None
+
     snaps, secs = [], []
     with ThreadPoolExecutor(max_workers=max(2, config.MAX_WORKERS // 2)) as pool:
-        futures = {pool.submit(_fetch_info, t): t for t in todo}
+        futures = {pool.submit(fetch, t): t for t in todo}
         for fut in as_completed(futures):
             t = futures[fut]
             info = fut.result()
@@ -1097,6 +1129,13 @@ def update_profiles(tickers: list[str], snapshot_date: date | None = None) -> in
     if secs:
         _enrich_securities(secs)
     log.info('profiles: %d snapshots (%d requested)', n, len(todo))
+    if refused.is_set() or not snaps:
+        why = ('Yahoo rate-limited the requests (HTTP 429)' if refused.is_set()
+               else 'Yahoo returned no profile for any ticker')
+        msg = f'{why}: {len(snaps)} of {len(todo)} stored'
+        log.warning('profiles: %s', msg)
+        db.record_ingest('profiles', str(snapshot_date), error=msg)
+        raise ProfilesRefused(msg)
     db.record_ingest('profiles', str(snapshot_date), rows=n)
     return n
 

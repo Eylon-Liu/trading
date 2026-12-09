@@ -336,3 +336,40 @@ def test_bars_after_the_last_completed_session_are_never_stored(fresh_db, fake_p
         fresh_db.read_sql('SELECT date FROM prices')['date']).dt.date
     assert live not in set(stored)
     assert target in set(stored)
+
+
+def test_profiles_stop_at_the_first_429_and_say_so(fresh_db, monkeypatch):
+    """Every request got a 429 for a month and the ingest logged success."""
+    import pytest
+
+    class YFRateLimitError(Exception):
+        pass
+
+    calls = []
+
+    def refused(ticker):
+        calls.append(ticker)
+        raise YFRateLimitError('Too Many Requests. Rate limited.')
+
+    import yfinance
+    monkeypatch.setattr(yfinance, 'Ticker', lambda t, **k: type(
+        'T', (), {'info': property(lambda self: refused(t))})())
+    monkeypatch.setattr(yahoo.config, 'MAX_WORKERS', 2)
+
+    with pytest.raises(yahoo.ProfilesRefused, match='0 of 40 stored'):
+        yahoo.update_profiles([f'T{i:02d}' for i in range(40)], date(2026, 12, 8))
+
+    assert len(calls) <= 2
+    log = fresh_db.read_sql("SELECT last_success, last_error FROM ingest_log "
+                            "WHERE source = 'profiles'")
+    assert log['last_success'].isna().all()
+    assert '429' in log['last_error'].iloc[0]
+
+
+def test_profiles_that_come_back_are_recorded_as_a_success(fresh_db, monkeypatch):
+    monkeypatch.setattr(yahoo, '_fetch_info', lambda t: {
+        'symbol': t, 'trailingPE': 21.0, 'forwardPE': 18.0, 'marketCap': 1e10})
+    assert yahoo.update_profiles(['AAA', 'BBB'], date(2026, 12, 8)) == 2
+    log = fresh_db.read_sql("SELECT rows, last_error FROM ingest_log "
+                            "WHERE source = 'profiles'")
+    assert log['last_error'].isna().all() and log['rows'].iloc[0] == 2

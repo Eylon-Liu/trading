@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -400,6 +401,89 @@ def check_macro_freshness(as_of: date | None = None) -> list[Finding]:
         f'{MACRO_MAX_LAG_DAYS} days; the regime flags built on them are out '
         f'of date.',
         [(r.series_id, str(r.last.date())) for r in stale.itertuples()])]
+
+
+# Yahoo profiles are best effort: full snapshots came every 1-13 days from
+# September to November. Two weeks without one means the source has stopped.
+PROFILE_MAX_AGE_DAYS = 14
+PROFILE_MIN_COVERAGE = 0.5
+
+
+def check_profile_freshness(index_symbol: str = 'SPY',
+                            as_of: date | None = None) -> list[Finding]:
+    """
+    The newest Yahoo profile snapshot that covers most of the index.
+
+    Yahoo is the only source of the P/E multiples and beta. The market-cap
+    fill for names SEC cannot supply writes to the same table every day, so a
+    day with rows is not a day with profiles: a row counts only if one of
+    those fields is filled. After the 2026-11-06 snapshot the table got 6-10
+    market-cap rows a day and nothing else while the ingest logged success.
+    """
+    from data import members as M
+    as_of = as_of or date.today()
+    names = set(M.members_asof(index_symbol, as_of))
+    if not names:
+        return []
+    df = db.read_sql(
+        'SELECT ticker, snapshot_date FROM profile_snapshots '
+        'WHERE snapshot_date <= :d AND (trailing_pe IS NOT NULL '
+        'OR forward_pe IS NOT NULL OR beta IS NOT NULL)',
+        {'d': str(as_of)}, parse_dates=['snapshot_date'])
+    per_day = df[df['ticker'].isin(names)].groupby('snapshot_date')['ticker'].nunique()
+    covered = per_day[per_day >= PROFILE_MIN_COVERAGE * len(names)]
+    last = covered.index.max() if not covered.empty else None
+    if last is not None and (pd.Timestamp(as_of) - last).days <= PROFILE_MAX_AGE_DAYS:
+        return []
+    when = str(last.date()) if last is not None else 'never'
+    return [Finding(
+        'provider profiles stopped', 'warning', 1,
+        f'No Yahoo profile snapshot has covered {index_symbol} since {when}. '
+        f'Forward and trailing P/E and beta are blank on the Intel page; no '
+        f'strategy scores them. The ingest log for "profiles" says why.',
+        [(index_symbol, f'last covering snapshot {when}')])]
+
+
+def check_dependencies(requirements: Path | None = None) -> list[Finding]:
+    """
+    Installed packages older than requirements.txt asks for.
+
+    yfinance 0.2.55 stayed installed under a `>=0.2.60` requirement. Yahoo
+    refused its profile requests, and nothing checked the version.
+    """
+    from importlib import metadata
+    try:
+        from packaging.requirements import InvalidRequirement, Requirement
+    except ImportError:                              # pragma: no cover
+        return []
+    import config
+    path = requirements or config.ROOT / 'requirements.txt'
+    if not path.exists():
+        return []
+    short = []
+    for line in path.read_text().splitlines():
+        line = line.split('#', 1)[0].strip()
+        if not line:
+            continue
+        try:
+            req = Requirement(line)
+        except InvalidRequirement:
+            continue
+        try:
+            have = metadata.version(req.name)
+        except metadata.PackageNotFoundError:
+            short.append((req.name, 'not installed'))
+            continue
+        if req.specifier and not req.specifier.contains(have, prereleases=True):
+            short.append((req.name, f'{have} installed, needs {req.specifier}'))
+    if not short:
+        return []
+    return [Finding(
+        'packages older than required', 'warning', len(short),
+        f'{len(short)} package(s) do not meet requirements.txt. Run '
+        f'`pip install -r requirements.txt`; a provider library behind its '
+        f'minimum can fail without an error.',
+        short)]
 
 
 def check_filing_dates() -> list[Finding]:
@@ -974,7 +1058,8 @@ def run_all(factors: pd.DataFrame | None = None,
     findings: list[Finding] = []
     for check in (check_price_sanity, check_price_freshness,
                   check_price_cadence, check_price_basis, check_member_prices,
-                  check_index_resolution, check_macro_freshness, check_filing_dates,
+                  check_index_resolution, check_macro_freshness,
+                  check_profile_freshness, check_dependencies, check_filing_dates,
                   check_split_coverage, check_split_events,
                   check_ticker_lineage, check_index_duplicates):
         try:
