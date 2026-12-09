@@ -208,6 +208,23 @@ def test_a_history_kept_on_its_old_basis_is_not_extended(fresh_db, monkeypatch):
     assert not _errors(fresh_db).empty
 
 
+def test_a_delisted_name_is_not_revived_from_massive(fresh_db, monkeypatch):
+    """Yahoo serves only a stale leftover bar; the gap after it is not a
+    provider hiccup for a second provider to paper over."""
+    target = MC.last_completed_session()
+    days = _sessions(target, 6)
+    fresh_db.upsert(fresh_db.prices,
+                    yahoo._to_rows(_bars(days[:-2], [100.0] * 4), 'TEST'))
+    monkeypatch.setattr(yahoo, '_fetch_chart',
+                        lambda *a, **k: _bars([days[1]], [280.0], ticker='TEST'))
+    _massive_serves(monkeypatch, _bars(days[-2:], [101.0] * 2, ticker='TEST'))
+
+    yahoo.update_prices(['TEST'])
+
+    assert _stored_dates(fresh_db) == days[:-2]
+    assert 'delisted' in _errors(fresh_db)['last_error'].iloc[0]
+
+
 def _stuck_since(fresh_db, monkeypatch, n_sessions, stored):
     target = MC.last_completed_session()
     days = _sessions(target, n_sessions)

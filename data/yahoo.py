@@ -513,7 +513,7 @@ def update_prices(tickers: list[str], period: str = '10y',
 
     written = 0
     rebase: dict[str, pd.DataFrame] = {}
-    kept_stale: set[str] = set()
+    no_fill: set[str] = set()
     with ThreadPoolExecutor(max_workers=config.MAX_WORKERS) as pool:
         futures = {pool.submit(_fetch_chart, t, p, ttl, target): t
                    for t, p in jobs}
@@ -533,6 +533,7 @@ def update_prices(tickers: list[str], period: str = '10y',
                             t, have[t][1], df['date'].iloc[0].date())
                 db.record_ingest('prices', t, error='provider history starts after the '
                                  'stored one ends — symbol reused; not appended')
+                no_fill.add(t)
                 continue
             if t in have and _ends_before(df, have[t][1]):
                 log.warning('prices: %s provider history ends %s, before the stored '
@@ -540,6 +541,7 @@ def update_prices(tickers: list[str], period: str = '10y',
                             t, df['date'].iloc[-1].date(), have[t][1])
                 db.record_ingest('prices', t, error='provider history ends before the '
                                  'stored one — delisted; not written')
+                no_fill.add(t)
                 continue
             if t in have and not force:
                 stored = _stored_bars(t, df['date'].min().date())
@@ -568,7 +570,7 @@ def update_prices(tickers: list[str], period: str = '10y',
         if full.empty or _basis_changed(full, recent):
             log.warning('prices: %s history re-based by the provider but the '
                         'full refetch did not match — kept stored bars', t)
-            kept_stale.add(t)
+            no_fill.add(t)
             db.record_ingest('prices', t,
                              error='history re-based by provider; full '
                                    'refetch failed — kept stored bars')
@@ -578,10 +580,10 @@ def update_prices(tickers: list[str], period: str = '10y',
             written += db.upsert(db.prices, rows)
             db.record_ingest('prices', t, rows=len(rows))
 
-    # A ticker whose stored history is on a basis the provider has since
-    # replaced must not be extended with bars on the new one.
-    written += _fill_gaps(sorted(t for t, _p in jobs if t not in kept_stale),
-                          target)
+    # Nothing the fetch refused is filled from Massive either: a symbol now
+    # naming another listing, a delisted name, or a history on a basis the
+    # provider has since replaced, which bars on the new basis would mix.
+    written += _fill_gaps(sorted(t for t, _p in jobs if t not in no_fill), target)
     log.info('prices: wrote %d rows across %d tickers', written, len(jobs))
     return written
 
