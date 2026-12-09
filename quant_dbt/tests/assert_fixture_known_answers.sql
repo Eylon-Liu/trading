@@ -49,7 +49,20 @@ with expected as (
 
         -- Staleness. STAL's revenue is current, so it must still produce a
         -- TTM — the guard rejects the share count alone, not the whole name.
-        ('STAL', 'ttm_revenue',    4 * 600e6)
+        ('STAL', 'ttm_revenue',    4 * 600e6),
+
+        -- Spin-off, not a split. The provider filed Corteva's seed
+        -- separation as 6665:1000, but no share count changed. Scaling by it
+        -- gives 4,445,555,000 — the share count of the company before the
+        -- business left, and the number this model produced until the
+        -- is_share_split rule landed.
+        ('SPIN', 'shares_diluted', 667e6),
+        ('SPIN', 'ttm_revenue',    4 * 4000e6),
+
+        -- Depleted equity. Revenue is unaffected by the equity rules; only
+        -- the ratios built on equity are. Asserted here so a regression that
+        -- drops the whole name is told apart from one that drops its ROE.
+        ('HIRO', 'ttm_revenue',    4 * 1500e6)
 
     ) as t(ticker, measure, expected_value)
 

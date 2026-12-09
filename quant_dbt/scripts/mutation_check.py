@@ -94,12 +94,56 @@ MUTATIONS = [
     Mutation(
         name='accept-stale-share-counts',
         path='models/intermediate/int_shares_split_adjusted.sql',
-        find='        when filing_age_days <= {{ max_share_age_days }}',
-        replace='        when 1 = 1  -- MUTATED: staleness guard removed',
+        find='        when filing_age_days > {{ max_share_age_days }} then null',
+        replace='        when false /* MUTATED: staleness guard removed */ then null',
         expect_failing='assert_stale_share_counts_rejected',
         why='A share count frozen since 2013 is treated as current, so every '
             'valuation factor divides by a denominator that predates a decade '
             'of buybacks.',
+    ),
+    Mutation(
+        name='treat-spinoff-as-split',
+        path='models/intermediate/int_split_events.sql',
+        find="    {{ is_share_split('ratio') }} as is_share_split,",
+        replace='    true as is_share_split,  -- MUTATED: every ratio is a split',
+        expect_failing='assert_fixture_known_answers',
+        why="Corteva's 6665:1000 spin-off scales the share count it never "
+            'changed: 667M becomes 4.45B, the company before the business left.',
+    ),
+    Mutation(
+        name='drop-roe-earnings-rule',
+        path='models/marts/fct_factor_inputs_pit.sql',
+        find='        when ttm_net_income is not null and abs(ttm_net_income) > 2.0 * equity\n            then null',
+        replace='        when false  -- MUTATED: earnings rule removed\n            then null',
+        expect_failing='assert_equity_denominator_rules',
+        why='Equity bought back to almost nothing yields an ROE of 900% that '
+            'reads as a quality score rather than as a missing denominator.',
+    ),
+    Mutation(
+        name='let-missing-assets-drop-roe',
+        path='models/marts/fct_factor_inputs_pit.sql',
+        # Restores the original shape, not just the original comparison. The
+        # bug was structural: the value lived in a WHEN-true branch with no
+        # ELSE, so a NULL comparison fell out of the CASE entirely. Swapping
+        # only the condition inside the current guards-return-null shape
+        # reproduces nothing — `NOT NULL` is NULL, so the branch is skipped
+        # and the ELSE still returns the ratio. The first version of this
+        # mutation did exactly that and the check correctly called it unproven.
+        find="""    case
+        when equity is null or equity <= 0
+            then null
+        when assets is not null and assets > 0 and equity / assets < 0.01
+            then null
+        when ttm_net_income is not null and abs(ttm_net_income) > 2.0 * equity
+            then null
+        else ttm_net_income / equity
+    end as return_on_equity""",
+        replace="""    case  /* MUTATED: the original NULL-propagating guard */
+        when equity > 0.01 * assets then ttm_net_income / nullif(equity, 0)
+    end as return_on_equity""",
+        expect_failing='assert_equity_denominator_rules',
+        why='The comparison is NULL rather than true when assets are absent, '
+            'so every filer without ingested assets silently loses its ROE.',
     ),
     Mutation(
         name='collapse-membership-history',

@@ -60,6 +60,7 @@ jobs:
       - name: Check parity with the original implementation
         run: |
           pip install -r trading-src/requirements.txt
+          QUANT_TRADING_PATH=trading-src python scripts/validate_is_share_split.py
           QUANT_TRADING_PATH=trading-src python scripts/parity_check.py
 
       - name: Upload docs site

@@ -38,15 +38,25 @@ TRADING = Path(os.environ.get('QUANT_TRADING_PATH', HERE.parent)).expanduser()
 # or they are answering different questions.
 AS_OF = dt.date(2026, 12, 31)
 
-# dbt column -> build_fundamentals column.
+# dbt column -> build_fundamentals column, and how close counts as equal.
+#
+# A dollar is the right tolerance for a dollar amount: the two paths sum the
+# same quarters and differ only in float accumulation order. It is useless for
+# a ratio, where every real disagreement is smaller than one — so ROE carries
+# its own.
+#
+# `roe` is here because the raw `equity` column cannot see the rule that
+# matters. build_fundamentals emits equity unfiltered and applies
+# _meaningful_equity only to the ratios built on it, so comparing equity alone
+# agreed happily while the two implementations disagreed about whether that
+# equity was usable at all.
 COMPARISONS = [
-    ('ttm_revenue',    'revenue_ttm'),
-    ('ttm_net_income', 'net_income_ttm'),
-    ('shares_diluted', 'shares_diluted'),
-    ('equity',         'equity'),
+    ('ttm_revenue',      'revenue_ttm',    1.0),
+    ('ttm_net_income',   'net_income_ttm', 1.0),
+    ('shares_diluted',   'shares_diluted', 1.0),
+    ('equity',           'equity',         1.0),
+    ('return_on_equity', 'roe',            1e-6),
 ]
-
-TOLERANCE = 1.0  # dollars; the two paths differ only in float accumulation order
 
 
 def python_side() -> pd.DataFrame:
@@ -82,7 +92,7 @@ def dbt_side() -> pd.DataFrame:
     with duckdb.connect(str(db), read_only=True) as con:
         return con.sql(
             'select ticker, ttm_revenue, ttm_net_income, shares_diluted, '
-            'equity from main.fct_factor_inputs_pit'
+            'equity, return_on_equity from main.fct_factor_inputs_pit'
         ).to_df()
 
 
@@ -99,7 +109,7 @@ def main() -> int:
     compared = 0
 
     for ticker in sorted(set(py.index) & set(sql.index)):
-        for sql_col, py_col in COMPARISONS:
+        for sql_col, py_col, tolerance in COMPARISONS:
             if py_col not in py.columns:
                 continue
             a, b = sql.loc[ticker, sql_col], py.loc[ticker, py_col]
@@ -114,13 +124,13 @@ def main() -> int:
             # unknowable and the other did not.
             if a_missing != b_missing:
                 mismatches.append(
-                    f'{ticker:>5}  {sql_col:<16} dbt='
-                    f'{"NULL" if a_missing else f"{a:,.0f}"}  python='
-                    f'{"NULL" if b_missing else f"{b:,.0f}"}')
-            elif abs(float(a) - float(b)) > TOLERANCE:
+                    f'{ticker:>5}  {sql_col:<17} dbt='
+                    f'{"NULL" if a_missing else f"{a:,.4g}"}  python='
+                    f'{"NULL" if b_missing else f"{b:,.4g}"}')
+            elif abs(float(a) - float(b)) > tolerance:
                 mismatches.append(
-                    f'{ticker:>5}  {sql_col:<16} dbt={a:>18,.0f}  '
-                    f'python={b:>18,.0f}  diff={float(a) - float(b):>,.0f}')
+                    f'{ticker:>5}  {sql_col:<17} dbt={a:>18,.4g}  '
+                    f'python={b:>18,.4g}  diff={float(a) - float(b):>,.4g}')
 
     if mismatches:
         print(f'{len(mismatches)} of {compared} comparisons disagree:\n')
