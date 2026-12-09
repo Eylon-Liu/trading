@@ -6,7 +6,19 @@ import time
 
 import pytest
 
+import config
 from core import jobs as JOBS
+
+
+@pytest.fixture(autouse=True)
+def _demo_mode_off(monkeypatch):
+    """Pin DEMO_MODE off for this module.
+
+    JOBS.start refuses every action under DEMO_MODE, so a developer with it
+    exported would watch the job tests fail on the demo gate rather than on
+    anything they were testing. The two demo tests set it themselves.
+    """
+    monkeypatch.setattr(config, 'DEMO_MODE', False)
 
 
 @pytest.fixture
