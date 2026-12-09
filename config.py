@@ -24,6 +24,7 @@ ROOT = Path(__file__).parent.resolve()
 DB_DIR = ROOT / 'db'
 CACHE_DIR = ROOT / 'cache'
 REPORT_DIR = ROOT / 'reports' / 'out'
+LOG_DIR = ROOT / 'logs'
 
 for _d in (DB_DIR, CACHE_DIR, REPORT_DIR):
     _d.mkdir(parents=True, exist_ok=True)
@@ -476,7 +477,8 @@ RETENTION = {
     'cache_days': 30,           # downloaded responses not refreshed since
     'log_days': 30,
     'report_days': 180,         # daily / news report files (monthly ones are kept)
-    'backups': 3,               # compressed database copies
+    'backups': 1,               # compressed database copies (~500 MB each): the
+                                # newest replaces the old once it checks out
 }
 
 # Built-in scheduler (`python cli.py scheduler`, used by the Docker setup).

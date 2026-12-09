@@ -3,8 +3,10 @@ Database upkeep: backups, integrity checks and one-off clean-ups.
 
 The store is the one thing in this project that cannot be rebuilt for free —
 index-membership history, profile snapshots and news accumulate forward and
-can never be backfilled. Copies are made by hand only (`db backup`): each is
-~570 MB compressed, and the owner chose disk space over a scheduled copy.
+can never be backfilled. A copy is made before each change to the data
+(`db backup`, and `db clean` does one first), never on a schedule, and only
+one is kept: a new copy replaces the old once it has checked out. Each is
+~500 MB compressed and the owner wants the disk space more than a history.
 Everything here is safe to run repeatedly; nothing deletes a row that any
 read path could still return.
 
@@ -95,16 +97,54 @@ def restore_to(backup_path: Path, dest: Path) -> Path:
     return dest
 
 
+class BackupFailed(RuntimeError):
+    """The new copy could not be made or did not check out; older copies were kept."""
+
+
+def _copy_problems(copy: Path, src: Path) -> list[str]:
+    """Why an uncompressed copy cannot stand in for `src`; empty when it can."""
+    def tables(path):
+        conn = sqlite3.connect(str(path))
+        try:
+            names = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            return names, [r[0] for r in conn.execute('PRAGMA quick_check')]
+        finally:
+            conn.close()
+    have, check = tables(copy)
+    want, _ = tables(src)
+    out = [] if check == ['ok'] else [f'integrity: {"; ".join(check[:3])}']
+    missing = sorted(want - have)
+    if missing:
+        out.append(f'{len(missing)} table(s) missing from the copy: '
+                   f'{", ".join(missing[:5])}')
+    return out
+
+
+def _reads_back(packed: Path) -> None:
+    """Decompress the whole file; gzip checks its CRC at the end and raises."""
+    with gzip.open(packed, 'rb') as fh:
+        while fh.read(1 << 24):
+            pass
+
+
 def backup(keep: int | None = None, dest_dir: Path | None = None,
            compress: bool = True) -> Path | None:
     """
     Copy the live database to db/backups/quant-YYYYmmdd-HHMM.sqlite.gz.
 
-    Uses SQLite's online backup API, which takes a consistent snapshot even
-    while the UI or an ingest is writing — a plain file copy of a WAL-mode
-    database can capture a half-applied transaction. The copy is gzipped
-    (about a quarter of the size) and the newest `keep` are kept: seven
-    uncompressed copies of a 0.8 GB store had been the largest thing on disk.
+    Made before a change to the data, so there is one known-good copy to go
+    back to. Uses SQLite's online backup API, which takes a consistent
+    snapshot even while the UI or an ingest is writing — a plain file copy of
+    a WAL-mode database can capture a half-applied transaction. The copy is
+    gzipped (about a third of the size).
+
+    Older copies are deleted only after the new one has checked out: the
+    uncompressed copy passes SQLite's quick_check and has every table, and
+    the gzip file decompresses end to end. A copy that fails is removed and
+    BackupFailed is raised, leaving the older copies untouched — deleting the
+    last good copy for a broken one would be worse than keeping both. The
+    newest `keep` are kept (config.RETENTION, one: each is ~500 MB).
     Restore with `python cli.py db restore`.
     """
     keep = config.RETENTION['backups'] if keep is None else keep
@@ -116,26 +156,46 @@ def backup(keep: int | None = None, dest_dir: Path | None = None,
 
     out_dir = dest_dir or BACKUP_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
+    need = src.stat().st_size * (1.5 if compress else 1.1)
+    free = shutil.disk_usage(out_dir).free
+    if free < need:
+        raise BackupFailed(f'only {free / 1e9:.1f} GB free on disk; a backup '
+                           f'needs about {need / 1e9:.1f} GB while it is made')
+
     dest = out_dir / f'quant-{datetime.now():%Y%m%d-%H%M}.sqlite'
     tmp = dest.with_suffix('.partial')
-
-    s = sqlite3.connect(str(src), timeout=60)
-    d = sqlite3.connect(str(tmp))
+    packed = dest.with_name(dest.name + '.gz')
+    part = packed.with_suffix('.partial')
     try:
-        s.backup(d)
+        s = sqlite3.connect(str(src), timeout=60)
+        d = sqlite3.connect(str(tmp))
+        try:
+            s.backup(d)
+        finally:
+            d.close()
+            s.close()
+        problems = _copy_problems(tmp, src)
+        if problems:
+            raise BackupFailed('the copy did not check out: ' + '; '.join(problems))
+        if compress:
+            with open(tmp, 'rb') as raw, gzip.open(part, 'wb', compresslevel=3) as out:
+                shutil.copyfileobj(raw, out, 1 << 20)
+            try:
+                _reads_back(part)
+            except (OSError, EOFError, gzip.BadGzipFile) as exc:
+                raise BackupFailed(f'the compressed copy does not read back: {exc}') from exc
+            part.replace(packed)
+            dest = packed
+        else:
+            tmp.replace(dest)
     finally:
-        d.close()
-        s.close()
-    if compress:
-        packed = dest.with_name(dest.name + '.gz')
-        part = packed.with_suffix('.partial')
-        with open(tmp, 'rb') as raw, gzip.open(part, 'wb', compresslevel=3) as out:
-            shutil.copyfileobj(raw, out, 1 << 20)
-        tmp.unlink()
-        part.replace(packed)
-        dest = packed
-    else:
-        tmp.replace(dest)
+        # Half-made files only. Never `dest`/`packed`: a failure happens
+        # before they are written, and that name may be an older good copy
+        # made the same minute.
+        for leftover in (tmp, part):
+            leftover.unlink(missing_ok=True)
+            for side in ('-wal', '-shm', '-journal'):
+                leftover.with_name(leftover.name + side).unlink(missing_ok=True)
 
     if keep and dest_dir is None:
         for old in list_backups()[keep:]:
@@ -143,7 +203,7 @@ def backup(keep: int | None = None, dest_dir: Path | None = None,
                 old.unlink()
             except OSError as exc:
                 log.warning('could not remove old backup %s: %s', old, exc)
-    log.info('backup written: %s', dest)
+    log.info('backup written and checked: %s', dest)
     return dest
 
 
@@ -369,7 +429,7 @@ def prune_attention(older_than_days: int) -> int:
 
 def prune_logs(older_than_days: int, max_append_mb: float = 5.0) -> int:
     """Old per-run logs go; an append-only log (cron's daily.log) keeps its tail."""
-    root = config.ROOT / 'logs'
+    root = config.LOG_DIR
     if not root.exists():
         return 0
     cutoff = time.time() - older_than_days * 86400
@@ -440,7 +500,7 @@ def usage() -> dict[str, float]:
     out['backups'] = _dir_mb(BACKUP_DIR)
     out['cache'] = _dir_mb(config.CACHE_DIR)
     out['reports'] = _dir_mb(config.REPORT_DIR)
-    out['logs'] = _dir_mb(config.ROOT / 'logs')
+    out['logs'] = _dir_mb(config.LOG_DIR)
     out['total'] = round(sum(out.values()), 1)
     return out
 

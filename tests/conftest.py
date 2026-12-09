@@ -39,13 +39,21 @@ def _session_schema():
 @pytest.fixture(autouse=True)
 def _private_db_dir(tmp_path_factory, monkeypatch):
     """
-    The run lock (and backups) live in config.DB_DIR. Left pointing at db/,
-    a test that runs `daily` took the live routine lock: on 2026-12-09 the
-    suite sat waiting behind the real 23:00 job, and a test holding the lock
-    would equally have made a real job wait.
+    Every folder a routine writes to or prunes points at a throwaway copy.
+
+    The run lock lives in config.DB_DIR. Left pointing at db/, a test that
+    runs `daily` took the live routine lock: on 2026-12-09 the suite sat
+    waiting behind the real 23:00 job. The same `daily` run ends in
+    housekeeping, which prunes backups, logs and the download cache: the
+    backup folder is fixed at import, so redirecting DB_DIR missed it, and
+    once retention dropped to one copy the suite deleted a real backup.
     """
     import config
+    from core import maintenance
     monkeypatch.setattr(config, 'DB_DIR', tmp_path_factory.mktemp('db_dir'))
+    monkeypatch.setattr(maintenance, 'BACKUP_DIR', config.DB_DIR / 'backups')
+    monkeypatch.setattr(config, 'CACHE_DIR', tmp_path_factory.mktemp('cache'))
+    monkeypatch.setattr(config, 'LOG_DIR', tmp_path_factory.mktemp('logs'))
 
 
 @pytest.fixture

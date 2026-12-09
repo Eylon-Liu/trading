@@ -61,7 +61,7 @@ ACTIONS: dict[str, Action] = {a.key: a for a in (
            ('earnings', '--refresh'), 'Upcoming report dates for your names.',
            '< 2 min'),
     Action('backup', '💾 Back up the database', ('db', 'backup'),
-           'Consistent, compressed copy to db/backups/ (keeps 3).', '1–2 min'),
+           'Consistent, compressed copy to db/backups/; replaces the old one once it checks out.', '1–2 min'),
 )}
 
 

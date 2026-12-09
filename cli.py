@@ -602,11 +602,19 @@ def cmd_db(args) -> int:
         return 0
 
     if args.action == 'backup':
-        out = M.backup(keep=args.keep)
+        try:
+            out = M.backup(keep=args.keep)
+        except M.BackupFailed as exc:
+            print(f'❌  backup not made, older copies kept: {exc}')
+            return 1
         if out is None:
             print('❌  backups are only supported for a local SQLite database')
             return 1
-        print(f'✅  backup written to {out}')
+        size = out.stat().st_size / 1e6
+        print(f'✅  backup written and checked: {out} ({size:,.0f} MB)')
+        others = M.list_backups()[1:]
+        if others:
+            print(f'   also kept: {", ".join(p.name for p in others)}')
         return 0
 
     if args.action == 'check':
@@ -623,7 +631,11 @@ def cmd_db(args) -> int:
 
     if args.action == 'clean':
         if not args.no_backup:
-            out = M.backup(keep=args.keep)
+            try:
+                out = M.backup(keep=args.keep)
+            except M.BackupFailed as exc:
+                print(f'❌  no clean-up without a good copy first: {exc}')
+                return 1
             if out:
                 print(f'💾  backup first: {out}')
         res = M.clean(vacuum=args.vacuum, factor_detail_days=args.prune_detail_days)
@@ -1279,8 +1291,8 @@ def build_parser() -> argparse.ArgumentParser:
     dly.add_argument('--skip-ingest', action='store_true')
     dly.add_argument('--skip-screens', action='store_true')
     dly.add_argument('--backup', action='store_true',
-                     help='back up the database afterwards (compressed, ~570 MB '
-                          'each; keeps 3). Not used by the scheduled runs')
+                     help='back up the database afterwards (compressed, ~500 MB; '
+                          'replaces the old copy). Not used by the scheduled runs')
     dly.add_argument('--no-llm', action='store_true',
                      help='skip the AI earnings reviews this run')
     dly.add_argument('--if-needed', action='store_true',

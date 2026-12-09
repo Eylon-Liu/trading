@@ -151,6 +151,64 @@ def test_only_the_newest_backups_are_kept(fresh_db, tmp_path, monkeypatch):
     assert 'quant-20260103-0700.sqlite' in names           # plain copies still count
 
 
+def _old_copies(tmp_path, monkeypatch):
+    monkeypatch.setattr(M, 'BACKUP_DIR', tmp_path / 'backups')
+    (tmp_path / 'backups').mkdir()
+    for stamp in ('20261204-2040', '20261208-1907'):
+        (tmp_path / 'backups' / f'quant-{stamp}.sqlite.gz').write_bytes(b'older copy')
+
+
+def test_a_new_backup_replaces_the_old_one(fresh_db, tmp_path, monkeypatch):
+    """One copy is kept: before each change, a checked new one replaces the last."""
+    _old_copies(tmp_path, monkeypatch)
+    _persist('r1', date(2026, 11, 6))
+    newest = M.backup()
+    assert [p.name for p in M.list_backups()] == [newest.name]
+    assert sorted(p.name for p in (tmp_path / 'backups').iterdir()) == [newest.name]
+
+
+def test_a_copy_that_fails_its_check_keeps_the_old_ones(fresh_db, tmp_path, monkeypatch):
+    _old_copies(tmp_path, monkeypatch)
+    monkeypatch.setattr(M, '_copy_problems', lambda copy, src: ['integrity: page 7 corrupt'])
+    with pytest.raises(M.BackupFailed, match='page 7'):
+        M.backup()
+    assert sorted(p.name for p in (tmp_path / 'backups').iterdir()) == [
+        'quant-20261204-2040.sqlite.gz', 'quant-20261208-1907.sqlite.gz']
+
+
+def test_a_compressed_copy_that_does_not_read_back_keeps_the_old_ones(
+        fresh_db, tmp_path, monkeypatch):
+    _old_copies(tmp_path, monkeypatch)
+
+    def truncated(path):
+        raise EOFError('Compressed file ended before the end-of-stream marker')
+    monkeypatch.setattr(M, '_reads_back', truncated)
+    with pytest.raises(M.BackupFailed, match='does not read back'):
+        M.backup()
+    assert len(list((tmp_path / 'backups').iterdir())) == 2
+
+
+def test_the_copy_check_catches_a_missing_table(fresh_db, tmp_path):
+    import sqlite3
+    src = M.sqlite_path()
+    copy = tmp_path / 'copy.sqlite'
+    sqlite3.connect(str(copy)).close()
+    [problem] = M._copy_problems(copy, src)
+    assert 'table(s) missing from the copy' in problem
+    assert M._copy_problems(src, src) == []
+
+
+def test_no_backup_without_room_on_disk(fresh_db, tmp_path, monkeypatch):
+    import shutil
+    from collections import namedtuple
+    _old_copies(tmp_path, monkeypatch)
+    usage = namedtuple('usage', 'total used free')
+    monkeypatch.setattr(shutil, 'disk_usage', lambda p: usage(10, 10, 0))
+    with pytest.raises(M.BackupFailed, match='free on disk'):
+        M.backup()
+    assert len(list((tmp_path / 'backups').iterdir())) == 2
+
+
 # ── retention: disk use levels off ───────────────────────────────
 
 def test_factor_detail_is_pruned_but_scores_are_kept(fresh_db):
@@ -228,7 +286,7 @@ def test_old_reports_and_logs_are_pruned(fresh_db, tmp_path, monkeypatch):
     import time
     import config
     monkeypatch.setattr(config, 'REPORT_DIR', tmp_path / 'out')
-    monkeypatch.setattr(config, 'ROOT', tmp_path)
+    monkeypatch.setattr(config, 'LOG_DIR', tmp_path / 'logs')
     (tmp_path / 'out').mkdir()
     (tmp_path / 'logs' / 'jobs').mkdir(parents=True)
     old_day = date.today() - timedelta(days=200)

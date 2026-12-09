@@ -102,3 +102,18 @@ def test_tests_never_take_the_live_routine_lock():
     import config
     live = (config.ROOT / 'db').resolve()
     assert live not in runlock.lock_path().resolve().parents
+
+
+def test_tests_never_touch_the_real_backups_logs_or_cache():
+    """A `daily` run in the suite ends in housekeeping, which deletes files."""
+    from pathlib import Path
+
+    import config
+    from core import maintenance
+    project = Path(config.__file__).resolve().parent
+    for name, path in (('backups', maintenance.BACKUP_DIR), ('cache', config.CACHE_DIR),
+                       ('logs', config.LOG_DIR), ('db', config.DB_DIR),
+                       ('backup listing', maintenance.list_backups()[0].parent
+                        if maintenance.list_backups() else Path('/nonexistent'))):
+        resolved = Path(path).resolve()
+        assert resolved != project and project not in resolved.parents, name

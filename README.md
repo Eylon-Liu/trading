@@ -351,7 +351,7 @@ profile snapshots, news — so it is worth protecting.
 
 ```bash
 python3 cli.py db status     # size, row counts, backups, anything cleanable
-python3 cli.py db backup     # consistent, compressed copy to db/backups/ (keeps 3)
+python3 cli.py db backup     # checked, compressed copy to db/backups/ (keeps the newest)
 python3 cli.py db check      # SQLite integrity check + consistency counts
 python3 cli.py db clean      # backup, then remove duplicate runs / news rows,
                              # orphans; --vacuum to return space to disk
