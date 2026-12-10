@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import config
 from core import db
 
 log = logging.getLogger(__name__)
@@ -356,7 +357,7 @@ def check_member_prices() -> list[Finding]:
 # How many names each index resolves to, give or take dual-class lines and a
 # pending change. Outside the range the membership read is broken, not the
 # index: from 2026-12-05 the S&P 500 resolved to 479 names.
-INDEX_SIZE = {'SPY': (495, 510), 'QQQ': (97, 104), 'DIA': (30, 30)}
+INDEX_SIZE = config.INDEX_SIZE
 # Share of a fund's weight its filed holdings must match to a ticker. Below
 # this, members are missing from the snapshot (McDonald's, Lowe's and 19
 # others were, 1.97% of SPY) or matched to the wrong company.
@@ -397,6 +398,43 @@ def check_index_resolution(as_of: date | None = None) -> list[Finding]:
             f'weight checks built on them, are incomplete.',
             [(r.index_symbol, f'{r.as_of} {r.w:.2f}% in {r.n} names')
              for r in low.itertuples()]))
+    return out
+
+
+def check_membership_current(as_of: date | None = None) -> list[Finding]:
+    """
+    Each tracked index's membership is current: confirmed against its source
+    in the last MEMBERS_MAX_AGE_DAYS, with no member acquired or stopped
+    trading since the list was taken (members.staleness).
+
+    AES and Bio-Techne were taken over on 2026-12-01 and stayed in the stored
+    S&P 500 until a hand refresh on 12-08; the Dow's list sat at 08-10 for
+    four months because reading no table was logged as a success.
+    """
+    from data import members as M
+    labels = {
+        'refresh': ('membership not confirmed', 'error',
+                    'index list(s) not confirmed against their source recently. '
+                    'Screens of those indexes read a list that may have changed.'),
+        'acquired': ('member acquired after the list', 'error',
+                     'member(s) filed a change-of-control and delisting 8-K after '
+                     'the stored list was taken: the company is gone, and its '
+                     'replacement is missing from every screen.'),
+        'stopped': ('member stopped trading', 'warning',
+                    'member(s) have had no bar for several sessions while the '
+                    'index ETF has: delisted or halted, and the list may be '
+                    'out of date.'),
+    }
+    found: dict[str, list] = {k: [] for k in labels}
+    for idx in config.TRACKED_INDEXES:
+        for p in M.staleness(idx, as_of):
+            found[p['kind']].append((idx if p['ticker'] == idx else f'{idx}:{p["ticker"]}',
+                                     p['detail']))
+    out = []
+    for kind, rows in found.items():
+        if rows:
+            check, severity, text = labels[kind]
+            out.append(Finding(check, severity, len(rows), f'{len(rows)} {text}', rows[:8]))
     return out
 
 
@@ -1079,7 +1117,8 @@ def run_all(factors: pd.DataFrame | None = None,
     findings: list[Finding] = []
     for check in (check_price_sanity, check_price_freshness,
                   check_price_cadence, check_price_basis, check_member_prices,
-                  check_index_resolution, check_macro_freshness,
+                  check_index_resolution, check_membership_current,
+                  check_macro_freshness,
                   check_profile_freshness, check_dependencies, check_filing_dates,
                   check_split_coverage, check_split_events,
                   check_ticker_lineage, check_index_duplicates):

@@ -72,9 +72,11 @@ class Source:
 # publishes on business mornings. Fetching faster than the source changes buys
 # nothing and spends rate limit.
 SOURCES: dict[str, Source] = {
-    'members':    Source('members', 'Index membership', 24 * 7, True,
-                         key_mode='global',
-                         note='Constituents change on scheduled reviews.'),
+    # Daily, per index. Reviews are scheduled, but takeovers, spin-offs and
+    # ad-hoc replacements are not: weekly left AES and Bio-Techne in the
+    # S&P 500 for a week after both were acquired and delisted.
+    'members':    Source('members', 'Index membership', 12, True,
+                         note='Confirmed every run; takeovers change it any day.'),
     'securities': Source('securities', 'Security master', 24 * 30, True,
                          key_mode='global',
                          note='CIK and SIC sector; effectively static.'),
@@ -348,16 +350,26 @@ def _sync_one(name: str, tickers: list[str], *, index: str | None,
 
     # ── index membership ─────────────────────────────────────────
     if name == 'members':
-        if not index:
-            return SourceResult(name, 'skipped', detail='no index given')
-        due = stale_keys(name, [index], force=force)
+        wanted = list(dict.fromkeys(([index] if index else [])
+                                    + list(config.TRACKED_INDEXES)))
+        due = stale_keys(name, wanted, force=force)
         if not due:
-            return SourceResult(name, 'fresh', total_keys=1)
-        emit(f'refreshing {src.label} for {index}')
-        rows = members.backfill(index, date.today() - timedelta(days=7))
-        db.record_ingest(name, index, rows=rows)
-        return SourceResult(name, 'fetched', rows=rows, stale_keys=1,
-                            total_keys=1)
+            return SourceResult(name, 'fresh', total_keys=len(wanted))
+        rows, failed = 0, []
+        for idx in due:
+            emit(f'refreshing {src.label} for {idx}')
+            try:
+                # backfill records its own success, or the failure it raises.
+                rows += members.backfill(idx, date.today() - timedelta(days=7))
+            except Exception as exc:               # noqa: BLE001
+                log.warning('membership refresh for %s failed: %s', idx, exc)
+                if not isinstance(exc, members.MembershipUnreadable):
+                    db.record_ingest(name, idx, error=str(exc)[:300])
+                failed.append(idx)
+        return SourceResult(name, 'failed' if failed and len(failed) == len(due)
+                            else 'fetched', rows=rows, stale_keys=len(due),
+                            total_keys=len(wanted), failed_keys=failed,
+                            detail=f'unreadable: {", ".join(failed)}' if failed else '')
 
     # ── whole-market sources ─────────────────────────────────────
     if name == 'policy':

@@ -165,6 +165,7 @@ def _complete_session(db, tickers, keys):
         'run_id': f'r-{k}', 'as_of': session, 'strategy': k,
         'universe_spec_json': spec.to_json(), 'universe_tickers': ','.join(tickers),
         'params_json': '{}', 'universe_n': len(tickers)} for k in keys])
+    db.record_ingest('members', 'SPY', rows=0)        # the 18:30 run confirmed the list
     return session, spec
 
 

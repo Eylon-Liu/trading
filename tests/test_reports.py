@@ -27,6 +27,7 @@ SPEC = UniverseSpec(preset='SPY')
 def store(fresh_db, monkeypatch, tmp_path):
     """Two sessions of runs for two strategies, prices, news and filings."""
     db = fresh_db
+    db.record_ingest('members', 'SPY', rows=0)    # membership confirmed, as each run does
     monkeypatch.setattr(config, 'REPORT_DIR', tmp_path / 'out')
     monkeypatch.setattr(config, 'WATCHLIST', ['NVDA'])
     # No network: the benchmark refresh and any auto-run must not fire.

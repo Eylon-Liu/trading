@@ -483,6 +483,16 @@ def _daily(args) -> int:
 
     # ── 1. pull ──────────────────────────────────────────────────
     if not args.skip_ingest:
+        # Membership first: the names to price come from it, and a member
+        # added today has to be priced today to be screened today.
+        # Every mode: it is one cheap call per index and is skipped when the
+        # list was confirmed within the day.
+        refreshed = None
+        try:
+            refreshed = sync.sync([], index=index, sources=['members'],
+                                  progress=lambda m: print(f'  ▸ {m}'))
+        except Exception as exc:                   # noqa: BLE001
+            print(f'⚠️  membership refresh failed: {exc}')
         try:
             tickers = members.latest_members(index)
         except Exception as exc:                   # noqa: BLE001
@@ -492,8 +502,13 @@ def _daily(args) -> int:
         print(f'▸ ingest {", ".join(sources) if sources else "all sources"} '
               f'for {len(tickers)} names')
         try:
-            rep = sync.sync(tickers, index=index, sources=sources,
-                            progress=lambda m: print(f'  ▸ {m}'))
+            rest = None if sources is None else [s for s in sources if s != 'members']
+            rep = (sync.sync(tickers, index=index, sources=rest,
+                             progress=lambda m: print(f'  ▸ {m}'))
+                   if rest is None or rest else sync.SyncReport())
+            if refreshed is not None:
+                rep.results = refreshed.results + [r for r in rep.results
+                                                   if r.name != 'members']
             print(f'  {rep.summary()}')
             if rescreen_only_if_changed and not rep.changed:
                 print('  the backup fetch found nothing new — screens left '
@@ -1105,7 +1120,13 @@ def _backup_plan(index: str, spec, session: date,
         tickers = members.latest_members(index)
     except Exception:                              # noqa: BLE001
         tickers = []
+    unconfirmed = [p for p in members.staleness(index) if p['kind'] == 'refresh']
     gap = sync.price_gap(sorted(set(tickers) | set(watch) | set(held)))
+    if unconfirmed:
+        # A new list can add names to price and change every screen; the
+        # screens are redone only if the refresh brings something new.
+        return ['members', 'prices'], (f'{index} membership not confirmed '
+                                       f'({unconfirmed[0]["detail"]})')
     if gap:
         return ['prices'], (f'{len(gap)} name(s) have no bar for {session}: '
                             f'{", ".join(gap[:10])}' + (' …' if len(gap) > 10 else ''))

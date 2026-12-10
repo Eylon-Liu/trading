@@ -27,7 +27,8 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -248,23 +249,39 @@ def _parse_constituent_table(html: str) -> list[str]:
     return out
 
 
+class MembershipUnreadable(RuntimeError):
+    """The index's constituent list could not be read from its source."""
+
+
+def wiki_pages(index_symbol: str) -> tuple[str, ...]:
+    """The Wikipedia pages the index's list has lived on, newest first."""
+    pages = config.INDEX_WIKI_PAGE.get(index_symbol) or ()
+    return (pages,) if isinstance(pages, str) else tuple(pages)
+
+
 def members_from_wiki(index_symbol: str, as_of: date) -> list[str]:
-    """Constituents of `index_symbol` as the page recorded them on `as_of`."""
-    page = config.INDEX_WIKI_PAGE.get(index_symbol)
-    if not page:
-        return []
+    """
+    Constituents of `index_symbol` as its Wikipedia list recorded them on `as_of`.
 
-    rev = _revision_at(page, as_of)
-    if rev is None:
-        return []
-    revid, _ts = rev
-
-    # A given revision's content is immutable, so cache it forever.
-    html = http.fetch_text(WIKI_REV, params={'oldid': revid},
-                           category='members', ttl=-1)
-    if not html:
-        return []
-    return _parse_constituent_table(html)
+    Tries each page the list has lived on, newest first, and takes the first
+    whose table has a plausible number of names. A page that exists but has
+    no such table (the Dow's article after its list moved out) is skipped
+    rather than read as an index with no members.
+    """
+    floor = 0.8 * config.INDEX_SIZE.get(index_symbol, (1, None))[0]
+    for page in wiki_pages(index_symbol):
+        rev = _revision_at(page, as_of)
+        if rev is None:
+            continue
+        # A given revision's content is immutable, so cache it forever.
+        html = http.fetch_text(WIKI_REV, params={'oldid': rev[0]},
+                               category='members', ttl=-1)
+        tickers = _parse_constituent_table(html) if html else []
+        if len(tickers) >= floor:
+            return tickers
+        log.info('%s: %r on %s lists %d names, not a constituents list',
+                 index_symbol, page, as_of, len(tickers))
+    return []
 
 
 # ─────────────────────────────────────────────
@@ -456,11 +473,13 @@ def backfill(index_symbol: str, start: date, end: date | None = None,
 
     written = 0
     skipped = 0
+    read_latest = False
     for ts in stamps:
         as_of = ts.date()
         tickers = members_from_wiki(index_symbol, as_of)
         if not tickers:
             continue
+        read_latest = read_latest or as_of == end
 
         # Only snapshot when the constituent set actually changed. An index
         # reconstitutes a few times a year, so a daily pull would otherwise
@@ -483,13 +502,28 @@ def backfill(index_symbol: str, start: date, end: date | None = None,
         log.info('%s: %d snapshot(s) unchanged, not stored', index_symbol,
                  skipped)
 
-    nport = _without_stored_duplicates(index_symbol, nport_holdings(index_symbol))
+    filed = nport_holdings(index_symbol)
+    nport = _without_stored_duplicates(index_symbol, filed)
     if not nport.empty:
         written += db.upsert(db.index_members, [
             {k: v for k, v in r.items() if k != 'period_end'}
             for r in nport.to_dict('records')
         ])
         log.info('%s N-PORT -> %d holding rows', index_symbol, len(nport))
+
+    # Reading nothing is a failure, not "unchanged". Recorded as a success,
+    # it kept the Dow's list at its 2026-08-10 snapshot for four months with
+    # nothing to say the refresh had stopped confirming it.
+    if wiki_pages(index_symbol):
+        unread = None if read_latest else (
+            f'no constituents list readable on Wikipedia for {end} '
+            f'(tried {", ".join(wiki_pages(index_symbol))})')
+    else:
+        unread = None if not filed.empty else (
+            f'no N-PORT holdings readable for {index_symbol}')
+    if unread:
+        db.record_ingest('members', index_symbol, error=unread)
+        raise MembershipUnreadable(unread)
 
     db.record_ingest('members', index_symbol, rows=written)
     return written
@@ -560,7 +594,21 @@ def members_asof(index_symbol: str, as_of: date | str,
     TJX or Vertex, and none of October's additions.
     """
     as_of = pd.to_datetime(as_of).date()
+    chosen_date, chosen_src = snapshot_of(index_symbol, as_of, source)
+    if chosen_date is None:
+        return []
+    rows = db.read_sql("""
+        SELECT DISTINCT ticker FROM index_members
+        WHERE index_symbol = :idx AND as_of = :d AND source = :s
+        ORDER BY ticker
+    """, {'idx': index_symbol, 'd': str(chosen_date), 's': chosen_src})
+    return sorted(current_symbols(rows['ticker'].tolist()))
 
+
+def snapshot_of(index_symbol: str, as_of: date | str,
+                source: str = 'auto') -> tuple[date | None, str | None]:
+    """The (date, source) of the snapshot members_asof reads for `as_of`."""
+    as_of = pd.to_datetime(as_of).date()
     if source == 'auto':
         has_wiki = db.read_sql(
             "SELECT 1 FROM index_members WHERE index_symbol = :idx "
@@ -576,15 +624,99 @@ def members_asof(index_symbol: str, as_of: date | str,
         ORDER BY as_of DESC LIMIT 1
     """, params)
     if snap.empty:
-        return []
+        return None, None
+    return pd.to_datetime(snap.iloc[0]['as_of']).date(), snap.iloc[0]['source']
 
-    chosen_date, chosen_src = snap.iloc[0]['as_of'], snap.iloc[0]['source']
-    rows = db.read_sql("""
-        SELECT DISTINCT ticker FROM index_members
-        WHERE index_symbol = :idx AND as_of = :d AND source = :s
-        ORDER BY ticker
-    """, {'idx': index_symbol, 'd': str(chosen_date), 's': chosen_src})
-    return sorted(current_symbols(rows['ticker'].tolist()))
+
+# 8-K items that together mean the company was taken over and its shares
+# delisted: change in control (5.01) and notice of delisting (3.01). AES and
+# Bio-Techne filed both on 2026-12-02, the day after their last session.
+ACQUIRED_ITEMS = ('3.01', '5.01')
+
+
+def staleness(index_symbol: str, as_of: date | None = None) -> list[dict]:
+    """
+    Signs that the stored membership of `index_symbol` is out of date on `as_of`.
+
+    Each is {'kind', 'ticker', 'detail'}; empty when the list is current.
+      refresh   the list was not confirmed against its source within
+                MEMBERS_MAX_AGE_DAYS, or the last refresh failed
+      acquired  a member filed an 8-K reporting a change in control and a
+                delisting notice after the snapshot was taken
+      stopped   a member has had no bar for PRICE_STALE_SESSIONS sessions
+                while the index's ETF has. Only names the routine prices every
+                day (QUANT_INDEX members): the Russell 2000's are not priced,
+                and 38 with a few bars from August read as delisted.
+    A membership list that is behind keeps companies that no longer trade
+    and misses the ones that replaced them, in every screen of the day.
+    """
+    from core import market_calendar as MC
+    as_of = as_of or date.today()
+    out: list[dict] = []
+
+    log_row = db.read_sql(
+        "SELECT last_success, last_error FROM ingest_log "
+        "WHERE source = 'members' AND key = :k", {'k': index_symbol},
+        parse_dates=['last_success'])
+    error = None if log_row.empty else log_row['last_error'].iloc[0]
+    failing = f' — refresh failing: {error}' if isinstance(error, str) and error else ''
+    if log_row.empty or pd.isna(log_row['last_success'].iloc[0]):
+        out.append({'kind': 'refresh', 'ticker': index_symbol,
+                    'detail': 'never confirmed against its source' + failing})
+    else:
+        # Stored in UTC; the day ends in New York. Compared as dates, a
+        # refresh at 19:00 ET was already "tomorrow" and looked a day newer.
+        seen = log_row['last_success'].iloc[0].to_pydatetime()
+        day_end = (datetime.combine(as_of, datetime.max.time(), ZoneInfo(config.QUANT_TZ))
+                   .astimezone(timezone.utc).replace(tzinfo=None))
+        if day_end - seen > timedelta(days=config.MEMBERS_MAX_AGE_DAYS):
+            out.append({'kind': 'refresh', 'ticker': index_symbol,
+                        'detail': f'last confirmed {seen:%Y-%m-%d}' + failing})
+        elif failing:
+            out.append({'kind': 'refresh', 'ticker': index_symbol,
+                        'detail': f'last refresh failed: {error}'})
+
+    snap, _src = snapshot_of(index_symbol, as_of)
+    names = members_asof(index_symbol, as_of)
+    if snap is None or not names:
+        return out
+    ph = ','.join(f':t{i}' for i in range(len(names)))
+    params = {f't{i}': t for i, t in enumerate(names)}
+
+    item_clause = ' AND '.join(f"items LIKE '%{i}%'" for i in ACQUIRED_ITEMS)
+    gone = db.read_sql(
+        f"SELECT ticker, MIN(filing_date) AS filed FROM sec_filings "
+        f"WHERE ticker IN ({ph}) AND form LIKE '8-K%' AND {item_clause} "
+        f"AND filing_date > :snap AND filing_date <= :asof GROUP BY ticker",
+        {**params, 'snap': str(snap), 'asof': str(as_of)})
+    for r in gone.itertuples():
+        out.append({'kind': 'acquired', 'ticker': r.ticker,
+                    'detail': f'change-of-control and delisting 8-K filed '
+                              f'{str(r.filed)[:10]}, after the {snap} list'})
+
+    priced = (set(names) if index_symbol == config.QUANT_INDEX
+              else set(names) & set(members_asof(config.QUANT_INDEX, as_of)))
+    if not priced:
+        return out
+    ph = ','.join(f':p{i}' for i in range(len(priced)))
+    params = {f'p{i}': t for i, t in enumerate(sorted(priced))}
+    etf = db.read_sql('SELECT MAX(date) AS d FROM prices WHERE ticker = :t AND date <= :a',
+                      {'t': index_symbol, 'a': str(as_of)})
+    if etf.empty or pd.isna(etf['d'].iloc[0]):
+        return out
+    cutoff = pd.to_datetime(etf['d'].iloc[0]).date()
+    for _ in range(config.PRICE_STALE_SESSIONS - 1):
+        cutoff = MC.previous_trading_day(cutoff)
+    last = db.read_sql(
+        f"SELECT ticker, MAX(date) AS d FROM prices WHERE ticker IN ({ph}) "
+        f"AND date <= :a GROUP BY ticker HAVING MAX(date) < :c",
+        {**params, 'a': str(as_of), 'c': str(cutoff)})
+    flagged = {o['ticker'] for o in out}
+    for r in last.itertuples():
+        if r.ticker not in flagged:
+            out.append({'kind': 'stopped', 'ticker': r.ticker,
+                        'detail': f'no bar since {str(r.d)[:10]}'})
+    return out
 
 
 def compare_sources(index_symbol: str, as_of: date | str) -> dict:

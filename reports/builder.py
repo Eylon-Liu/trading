@@ -609,14 +609,50 @@ def _esc(v) -> str:
                            else str(v))
 
 
+def _report_index(spec_json: str | None) -> str:
+    """The index a report's universe is drawn from (QUANT_INDEX by default)."""
+    try:
+        if spec_json:
+            return UniverseSpec.from_json(spec_json).preset or config.QUANT_INDEX
+    except (TypeError, ValueError) as exc:
+        log.debug('universe spec unreadable (%s)', exc)
+    return config.QUANT_INDEX
+
+
+INDEX_NAMES = {'SPY': 'S&P 500', 'QQQ': 'Nasdaq-100', 'DIA': 'Dow 30', 'IWM': 'Russell 2000'}
+
+
+def membership_warnings(index: str, as_of: date) -> list[str]:
+    """
+    One line when the index's stored membership may be out of date.
+
+    A brief screened on a stale list ranks companies that were taken over
+    and leaves out the ones that replaced them, and nothing on the page
+    shows it: AES and Bio-Techne stayed in the S&P 500 for a week after
+    both were acquired.
+    """
+    from data import members as MB
+    # A member with no recent bar is already named by the price-gap line.
+    problems = [p for p in (_safe(lambda: MB.staleness(index, as_of), []) or [])
+                if p['kind'] in ('refresh', 'acquired')]
+    if not problems:
+        return []
+    bits = []
+    for p in problems:
+        if p['kind'] == 'refresh':
+            bits.append(f'the list was {p["detail"]}')
+        else:
+            bits.append(f'{p["ticker"]}: {p["detail"]}')
+    return [f'{INDEX_NAMES.get(index, index)} membership may be out of date — '
+            + '; '.join(bits[:6]) + (f' and {len(bits) - 6} more' if len(bits) > 6 else '')
+            + '. Screens may include companies that left the index and miss '
+              'the ones that joined.']
+
+
 def _report_names(spec_json: str | None, as_of: date, watchlist: list[str],
                   held: list[str]) -> list[str] | None:
     """What a report covers: its index's members, followed and held names."""
-    index = config.QUANT_INDEX
-    try:
-        index = UniverseSpec.from_json(spec_json).preset or index if spec_json else index
-    except (TypeError, ValueError) as exc:
-        log.debug('universe spec unreadable (%s); using %s', exc, index)
+    index = _report_index(spec_json)
     base = _safe(lambda: PF.followed_names(index, as_of))
     return None if base is None else sorted(set(base) | set(watchlist) | set(held))
 
@@ -687,7 +723,8 @@ def _price_gap_warnings(expected: date, names: list[str] | None = None) -> list[
 
 
 def freshness_warnings(as_of: date, data_through: date | None,
-                       names: list[str] | None = None) -> list[str]:
+                       names: list[str] | None = None,
+                       index: str | None = None) -> list[str]:
     """
     Plain statements of anything stale, for the top of the email.
 
@@ -698,9 +735,10 @@ def freshness_warnings(as_of: date, data_through: date | None,
     S&P 500 as stocks with no close.
     """
     expected = expected_session(as_of)
+    index = index or config.QUANT_INDEX
     if names is None:
-        names = _safe(lambda: PF.followed_names(config.QUANT_INDEX, as_of))
-    out = []
+        names = _safe(lambda: PF.followed_names(index, as_of))
+    out = membership_warnings(index, as_of)
     newest = _newest_bar(config.BENCHMARK_TICKER)
     if newest is None:
         out.append('No price data is stored yet — run '
@@ -2096,7 +2134,8 @@ def build_report(strategy: str | None = None, kind: str = 'daily',
         if 'error' not in payload:
             payload['freshness_warnings'] = freshness_warnings(
                 as_of, payload.get('data_through'),
-                _report_names(spec_json, as_of, watchlist, held_names))
+                _report_names(spec_json, as_of, watchlist, held_names),
+                index=_report_index(spec_json))
             payload['calendar_note'] = _calendar_note(as_of) if kind == 'daily' else None
             only_watch = [t for t in watchlist if t not in held_names]
             if only_watch:

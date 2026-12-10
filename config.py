@@ -237,12 +237,26 @@ INDEX_ETF_SERIES = {
 }
 
 # Wikipedia pages carrying the constituent tables (used with the MediaWiki
-# revision API to reconstruct point-in-time membership).
+# revision API to reconstruct point-in-time membership), newest home first.
+# A list moves: the Dow's left its article after 2026-07-30 and the
+# Nasdaq-100's moved too, so for months both read as no members and kept
+# the last good snapshot. Older revisions are still read from the old page.
 INDEX_WIKI_PAGE = {
-    'SPY': 'List of S&P 500 companies',
-    'QQQ': 'Nasdaq-100',
-    'DIA': 'Dow Jones Industrial Average',
+    'SPY': ('List of S&P 500 companies',),
+    'QQQ': ('List of NASDAQ-100 companies', 'Nasdaq-100'),
+    'DIA': ('List of Dow Jones Industrial Average companies',
+            'Dow Jones Industrial Average'),
 }
+# Indexes whose membership the daily run keeps current, whether or not the
+# report screens them: a screen of any of them must not read a stale list.
+TRACKED_INDEXES = ('SPY', 'QQQ', 'DIA', 'IWM')
+# A membership list not confirmed against its source for this long is out of
+# date: refreshed daily, so two days means the refresh is failing.
+MEMBERS_MAX_AGE_DAYS = 2
+# How many names each index resolves to, give or take dual-class lines and a
+# pending change. Outside the range the membership read is broken, not the
+# index: from 2026-12-05 the S&P 500 resolved to 479 names.
+INDEX_SIZE = {'SPY': (495, 510), 'QQQ': (97, 104), 'DIA': (30, 30)}
 
 # Defaults for the tradability screen. A signal you cannot fill is not a signal.
 MIN_MARKET_CAP = 300_000_000     # USD
