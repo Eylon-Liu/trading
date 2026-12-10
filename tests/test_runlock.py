@@ -113,6 +113,7 @@ def test_tests_never_touch_the_real_backups_logs_or_cache():
     project = Path(config.__file__).resolve().parent
     for name, path in (('backups', maintenance.BACKUP_DIR), ('cache', config.CACHE_DIR),
                        ('logs', config.LOG_DIR), ('db', config.DB_DIR),
+                       ('reports', config.REPORT_DIR),
                        ('backup listing', maintenance.list_backups()[0].parent
                         if maintenance.list_backups() else Path('/nonexistent'))):
         resolved = Path(path).resolve()

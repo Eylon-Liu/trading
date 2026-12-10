@@ -54,6 +54,10 @@ def _private_db_dir(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(maintenance, 'BACKUP_DIR', config.DB_DIR / 'backups')
     monkeypatch.setattr(config, 'CACHE_DIR', tmp_path_factory.mktemp('cache'))
     monkeypatch.setattr(config, 'LOG_DIR', tmp_path_factory.mktemp('logs'))
+    # A test running `daily` for today writes today's report file: on
+    # 2026-12-09 one overwrote the brief that had been emailed with a
+    # "No stored runs found" page from its empty database.
+    monkeypatch.setattr(config, 'REPORT_DIR', tmp_path_factory.mktemp('reports'))
 
 
 @pytest.fixture
