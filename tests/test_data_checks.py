@@ -384,6 +384,53 @@ def test_report_names_every_stale_index_etf_and_stock(fresh_db):
     assert 'IWM' not in text and 'AAPL' not in text
 
 
+def _left_the_index(db):
+    """AAPL and NVDA are members (NVDA a session behind); AES and TTD left."""
+    from quant import portfolio as PF
+    days = _last_sessions(5)
+    _members(db, [('AAPL', 0.5), ('NVDA', 0.5)], as_of=days[0])
+    for t in ('SPY', 'QQQ', 'DIA', 'IWM', 'AAPL'):
+        _priced(db, t, days)
+    _priced(db, 'NVDA', days[:-1])
+    _priced(db, 'AES', days[:-3])                 # acquired, no longer fetched
+    _priced(db, 'TTD', days[:-2])                 # left the index, but still held
+    PF.add_lot('TTD', 10, 15.0, opened=days[0])
+    return days
+
+
+def test_the_brief_ignores_names_that_left_the_index(fresh_db):
+    """The 12-09 brief listed six former members as stocks with no close."""
+    from reports import builder as B
+    days = _left_the_index(fresh_db)
+    text = ' '.join(B.freshness_warnings(date.today(), days[-1]))
+    assert '2 stock(s)' in text and 'NVDA' in text and 'TTD' in text
+    assert 'AES' not in text
+
+
+def test_the_brief_checks_the_names_its_own_universe_covers(fresh_db):
+    from reports import builder as B
+    days = _left_the_index(fresh_db)
+    names = B._report_names(None, date.today(), watchlist=['AES'], held=[])
+    assert 'AES' in names and 'NVDA' in names
+    text = ' '.join(B.freshness_warnings(date.today(), days[-1], names))
+    assert 'AES' in text                          # watched, so its gap counts
+
+
+def test_audit_ignores_names_that_left_the_index(fresh_db):
+    _left_the_index(fresh_db)
+    [stale] = [f for f in V.check_price_freshness()
+               if f.check == 'prices behind the last session']
+    assert sorted(t for t, _ in stale.examples) == ['NVDA', 'TTD']
+
+
+def test_audit_flags_a_member_never_priced(fresh_db):
+    days = _left_the_index(fresh_db)
+    _members(fresh_db, [('AAPL', 0.4), ('NVDA', 0.4), ('RKT', 0.2)], as_of=days[1])
+    [never] = [f for f in V.check_price_freshness()
+               if f.check == 'followed names never priced']
+    assert never.severity == 'error' and never.examples == [('RKT', 'no bars')]
+
+
 def test_a_stale_index_row_is_labelled_in_the_snapshot():
     from reports import builder as B
     day = _last_sessions(2)[0]

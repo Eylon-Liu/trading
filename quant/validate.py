@@ -138,8 +138,16 @@ def check_price_sanity() -> list[Finding]:
 
 
 def check_price_freshness() -> list[Finding]:
-    """Names still being priced whose newest bar misses the last session."""
+    """
+    Names still being priced whose newest bar misses the last session.
+
+    "Still being priced" is the followed set (index members, watchlist,
+    positions, index ETFs), not every ticker with a recent bar: a name that
+    left the index stops being fetched, and on 2026-12-09 six such names
+    (two acquired, four moved out of the S&P 500) read as missing closes.
+    """
     from core import market_calendar as MC
+    from quant import portfolio as PF
     target = MC.last_completed_session()
     df = db.read_sql(
         "SELECT ticker, MAX(date) AS last FROM prices WHERE date >= :since "
@@ -147,15 +155,28 @@ def check_price_freshness() -> list[Finding]:
         "ORDER BY last, ticker",
         {'since': str(target - timedelta(days=14)), 't': str(target)},
         parse_dates=['last'])
-    if df.empty:
-        return []
-    return [Finding(
-        'prices behind the last session', 'warning', len(df),
-        f'{len(df)} name(s) priced in the last two weeks have no bar for '
-        f'{target}. A provider gap is refetched on the next ingest; a name '
-        f'that stopped trading is left out of screens after '
-        f'a few sessions.',
-        [(r.ticker, str(r.last.date())) for r in df.head(8).itertuples()])]
+    followed = PF.followed_names()
+    out = []
+    if followed is not None:
+        df = df[df['ticker'].isin(followed)]
+        priced = set(db.read_sql('SELECT DISTINCT ticker FROM prices')['ticker'])
+        never = sorted(set(followed) - priced)
+        if never:
+            out.append(Finding(
+                'followed names never priced', 'error', len(never),
+                f'{len(never)} name(s) the routine follows (index members, '
+                f'watchlist, positions) have no price bar at all. They are '
+                f'missing from every screen without a gap warning, since a '
+                f'gap needs an earlier bar to be behind.',
+                [(t, 'no bars') for t in never[:8]]))
+    if not df.empty:
+        out.append(Finding(
+            'prices behind the last session', 'warning', len(df),
+            f'{len(df)} followed name(s) have no bar for {target}. A provider '
+            f'gap is refetched on the next ingest; a name that stopped trading '
+            f'is left out of screens after a few sessions.',
+            [(r.ticker, str(r.last.date())) for r in df.head(8).itertuples()]))
+    return out
 
 
 def check_price_cadence() -> list[Finding]:

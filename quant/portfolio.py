@@ -76,6 +76,35 @@ def watchlist() -> list[str]:
     return sorted(set(stored) | set(config.WATCHLIST))
 
 
+# The index ETFs the report's market snapshot reads; priced every day.
+INDEX_ETFS = ('SPY', 'QQQ', 'DIA', 'IWM')
+
+
+def followed_names(index_symbol: str | None = None,
+                   as_of: date | None = None) -> list[str] | None:
+    """
+    Names the daily routine keeps priced: the index's members as of `as_of`,
+    the watchlist, open positions and the index ETFs. None when the index's
+    membership is unknown, so callers fall back to checking everything.
+
+    A name outside these is no longer fetched, so its missing bar is
+    expected rather than a gap. On 2026-12-09 the email warned that AES,
+    TECH (both acquired), BLDR, TAP, TTD (left the S&P 500 in September)
+    and CTVA (moved to the S&P 400) had no close — none was in the report.
+    """
+    from data import members
+    index_symbol = index_symbol or config.QUANT_INDEX
+    base = members.members_asof(index_symbol, as_of or date.today())
+    if not base:
+        return None
+    names = set(base) | set(watchlist()) | set(INDEX_ETFS)
+    try:
+        names |= set(lots('open')['ticker'])
+    except Exception as exc:                       # noqa: BLE001
+        log.debug('open positions unavailable: %s', exc)
+    return sorted(names)
+
+
 # ─────────────────────────────────────────────
 # POSITIONS
 # ─────────────────────────────────────────────

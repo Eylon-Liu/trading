@@ -609,6 +609,18 @@ def _esc(v) -> str:
                            else str(v))
 
 
+def _report_names(spec_json: str | None, as_of: date, watchlist: list[str],
+                  held: list[str]) -> list[str] | None:
+    """What a report covers: its index's members, followed and held names."""
+    index = config.QUANT_INDEX
+    try:
+        index = UniverseSpec.from_json(spec_json).preset or index if spec_json else index
+    except (TypeError, ValueError) as exc:
+        log.debug('universe spec unreadable (%s); using %s', exc, index)
+    base = _safe(lambda: PF.followed_names(index, as_of))
+    return None if base is None else sorted(set(base) | set(watchlist) | set(held))
+
+
 def expected_session(as_of: date) -> date:
     """
     The session whose close a report dated `as_of` should reflect.
@@ -630,23 +642,29 @@ def _newest_bar(ticker: str) -> date | None:
     return pd.to_datetime(row['d'].iloc[0]).date()
 
 
-def price_gaps(expected: date) -> pd.DataFrame:
+def price_gaps(expected: date, names: list[str] | None = None) -> pd.DataFrame:
     """
     Tickers priced in the last two weeks whose newest bar predates `expected`.
 
     The benchmark alone is not a sufficient test: on 2026-12-03 SPY was
     current while QQQ, DIA, IWM and 26 stocks were a session behind.
+    `names` limits it to what is still followed (PF.followed_names): a name
+    that left the index is no longer fetched, and its last bar from two weeks
+    ago is not a gap.
     """
-    return db.read_sql(
+    gaps = db.read_sql(
         "SELECT ticker, MAX(date) AS last FROM prices WHERE date >= :since "
         "AND ticker NOT LIKE '^%' GROUP BY ticker HAVING MAX(date) < :exp "
         "ORDER BY last, ticker",
         {'since': str(expected - timedelta(days=14)), 'exp': str(expected)},
         parse_dates=['last'])
+    if names is not None:
+        gaps = gaps[gaps['ticker'].isin(set(names) | set(BENCH_TICKERS))]
+    return gaps.reset_index(drop=True)
 
 
-def _price_gap_warnings(expected: date) -> list[str]:
-    gaps = price_gaps(expected)
+def _price_gap_warnings(expected: date, names: list[str] | None = None) -> list[str]:
+    gaps = price_gaps(expected, names)
     if gaps.empty:
         return []
     out = []
@@ -668,14 +686,20 @@ def _price_gap_warnings(expected: date) -> list[str]:
     return out
 
 
-def freshness_warnings(as_of: date, data_through: date | None) -> list[str]:
+def freshness_warnings(as_of: date, data_through: date | None,
+                       names: list[str] | None = None) -> list[str]:
     """
     Plain statements of anything stale, for the top of the email.
 
     A brief built on yesterday's numbers because last night's ingest failed
-    looks exactly like a current one; the only defence is to say so.
+    looks exactly like a current one; the only defence is to say so. Only
+    names still followed count (`names`, by default PF.followed_names for
+    QUANT_INDEX): the brief of 2026-12-09 listed six that had left the
+    S&P 500 as stocks with no close.
     """
     expected = expected_session(as_of)
+    if names is None:
+        names = _safe(lambda: PF.followed_names(config.QUANT_INDEX, as_of))
     out = []
     newest = _newest_bar(config.BENCHMARK_TICKER)
     if newest is None:
@@ -686,7 +710,7 @@ def freshness_warnings(as_of: date, data_through: date | None) -> list[str]:
                    f'the last completed session was {_fmt_day(expected)}. '
                    f'The price ingest may have failed — check logs/.')
     else:
-        out.extend(_price_gap_warnings(expected))
+        out.extend(_price_gap_warnings(expected, names))
     if data_through is not None and data_through < expected:
         out.append(f'Screens were last run for {_fmt_day(data_through)}, not '
                    f'{_fmt_day(expected)}. Rankings and signals below are '
@@ -2071,7 +2095,8 @@ def build_report(strategy: str | None = None, kind: str = 'daily',
         bench = _index_performance(as_of)
         if 'error' not in payload:
             payload['freshness_warnings'] = freshness_warnings(
-                as_of, payload.get('data_through'))
+                as_of, payload.get('data_through'),
+                _report_names(spec_json, as_of, watchlist, held_names))
             payload['calendar_note'] = _calendar_note(as_of) if kind == 'daily' else None
             only_watch = [t for t in watchlist if t not in held_names]
             if only_watch:
