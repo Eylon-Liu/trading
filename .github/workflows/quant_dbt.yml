@@ -10,7 +10,11 @@ name: quant_dbt
 on:
   push:
     branches: [main]
-    paths: ['quant_dbt/**', '.github/workflows/quant_dbt.yml']
+    # fundamentals.py is here, not only under pull_request: the models are a
+    # translation of it, so a change there can invalidate them even when
+    # nothing in quant_dbt/ moves. That is exactly how this drifted for seven
+    # weeks while every check stayed green.
+    paths: ['quant_dbt/**', 'quant/fundamentals.py', '.github/workflows/quant_dbt.yml']
   pull_request:
     paths: ['quant_dbt/**', 'quant/fundamentals.py', '.github/workflows/quant_dbt.yml']
   workflow_dispatch:
@@ -33,6 +37,37 @@ jobs:
 
       - name: Install
         run: pip install -r requirements.txt
+
+      # Deliberately does not fail the build. The models are a translation of
+      # fundamentals.py, so a change there without a change here is worth a
+      # look — but this repo's author edits that file often and legitimately,
+      # and a check that fires on every such PR would be ignored within a
+      # week, which is worse than no check. It writes to the run summary
+      # instead, where it is visible without being in the way.
+      #
+      # The real protection is the parity step below. This only flags that
+      # the fixtures may now be too narrow for parity to mean anything.
+      - name: Note possible drift
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: |
+          base="origin/${{ github.base_ref }}"
+          git fetch --depth=1 origin "${{ github.base_ref }}" >/dev/null 2>&1 || true
+          changed=$(git diff --name-only "$base"...HEAD 2>/dev/null || true)
+          if echo "$changed" | grep -q '^quant/fundamentals.py$' \
+             && ! echo "$changed" | grep -q '^quant_dbt/'; then
+            {
+              echo "### quant_dbt may have drifted"
+              echo
+              echo "\`quant/fundamentals.py\` changed and \`quant_dbt/\` did not."
+              echo "The models are a translation of that file. Parity still ran"
+              echo "below, but it can only compare what the fixtures exercise —"
+              echo "if this change added a rule no fixture triggers, parity will"
+              echo "pass and the models will still be wrong."
+              echo
+              echo "Worth asking: does this change need a fixture?"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # Builds every model and runs every test against the committed fixtures.
       # No warehouse, no credentials, no network.
@@ -57,6 +92,7 @@ jobs:
       - name: Check parity with the original implementation
         run: |
           pip install -r ../requirements.txt
+          QUANT_TRADING_PATH=.. python scripts/validate_is_share_split.py
           QUANT_TRADING_PATH=.. python scripts/parity_check.py
 
       - name: Upload docs site

@@ -13,8 +13,10 @@ bugs were found.
 
 ```bash
 pip install -r requirements.txt
-DBT_PROFILES_DIR=. dbt build          # 15 models, 29 tests, no external state
-python scripts/mutation_check.py      # proves the tests can actually fail
+DBT_PROFILES_DIR=. dbt build              # 16 models, 30 tests, no external state
+python scripts/mutation_check.py          # proves the tests can actually fail
+python scripts/parity_check.py            # compares against the Python original
+python scripts/validate_is_share_split.py # checks one tricky translation
 ```
 
 ---
@@ -35,6 +37,9 @@ Each row is a fixture in `seeds/`, a guard in `models/`, and an assertion in `te
 | **Proxy units** — a DEF 14A reports in thousands and is filed *after* the 10-K | $3.5B became **$3,511** | `int_facts_pit` (form whitelist) |
 | **Split restatement** — prices are restated for splits, SEC share counts are not | Lam Research: **$3.1B** market cap vs ~$30B actual, a 66% earnings yield, top-ranked everywhere | `int_shares_split_adjusted` |
 | **Frozen share count** — Exxon stopped filing the diluted tag in 2013 and kept buying back stock | A **twelve-year-old** denominator under every valuation factor | `int_shares_split_adjusted` (staleness guard) |
+| **Spin-off filed as a split** — the provider records Corteva's seed separation as 6665:1000, GE Vernova's as 1253:1000. No share count changed. | Corteva's 667M shares became **4.45B** — the company before the business left | `int_split_events`, `is_share_split` macro |
+| **Depleted equity as a denominator** — GoDaddy carries $0.01B of equity on $0.91B of earnings | ROE of **13,587%**, which winsorizes into merely "excellent" | `fct_factor_inputs_pit` |
+| **`NULL` is not `false`** — `equity > 0.01 * assets` is NULL when assets are missing, so the whole CASE fell through | ROE silently dropped for every filer whose assets weren't ingested | `fct_factor_inputs_pit` |
 
 ### The three that are really the same bug
 
@@ -137,6 +142,10 @@ admit-cumulative-as-quarter    caught by assert_no_overlapping_durations_summed
 drop-form-whitelist            caught by assert_fixture_known_answers
 skip-restatement-collapse      caught by assert_one_row_per_period_after_dedupe
 mix-price-bases                caught by assert_prices_single_adjustment_basis
+accept-stale-share-counts      caught by assert_stale_share_counts_rejected
+treat-spinoff-as-split         caught by assert_fixture_known_answers
+drop-roe-earnings-rule         caught by assert_equity_denominator_rules
+let-missing-assets-drop-roe    caught by assert_equity_denominator_rules
 collapse-membership-history    caught by assert_membership_is_point_in_time
 tag-choice-by-magnitude-only   caught by assert_fixture_known_answers
 ```
@@ -144,7 +153,11 @@ tag-choice-by-magnitude-only   caught by assert_fixture_known_answers
 It runs in CI, so a test that quietly stops checking anything fails the build instead of
 passing silently. The first version of the form-whitelist mutation was itself broken — it
 added a form to the allowlist rather than removing the filter, so nothing was mutated and
-the check correctly reported the test as unproven.
+the check correctly reported the test as unproven. It happened again with
+`let-missing-assets-drop-roe`: swapping the condition inside the current
+guards-return-null shape reproduced nothing, because `NOT NULL` is NULL and the branch
+was simply skipped. Reproducing that bug needed the original *shape* back, not the
+original comparison — which is itself the reason the bug existed.
 
 ## Checking against the original
 
@@ -154,7 +167,7 @@ the source logic would pass them both. `scripts/parity_check.py` brings in the i
 party: it runs the trading repo's `build_fundamentals` over the same fixtures and compares.
 
 ```
-18 comparisons agree across 7 tickers (as_of 2026-12-31)
+29 comparisons agree across 9 tickers (as_of 2026-12-31)
 ```
 
 It earned its place on the first run, with two disagreements:
@@ -172,6 +185,47 @@ It earned its place on the first run, with two disagreements:
 
 The second one is the better story. Two implementations disagreeing tells you something is
 wrong; it does not tell you which side, and the obvious suspect was not the culprit.
+
+## Then it drifted anyway
+
+Seven weeks later the models were wrong again, and **everything above was still green.**
+
+`quant/fundamentals.py` had taken 243 new lines — spin-off handling among them — and the
+SQL had taken none. CI ran parity against the *current* Python on every push, exactly as
+designed, and reported 18 of 18 agreeing. It was telling the truth. The fixtures just had
+nothing in them that touched the new logic: one clean 10-for-1 split, no spin-off, no
+company whose equity had been bought back to nothing.
+
+Three divergences were live by then:
+
+| | What the models did | What the Python did |
+|---|---|---|
+| Corteva's 6665:1000 spin-off | scaled 667M shares to **4,445,555,000** | left them at 667M |
+| GoDaddy-shaped equity | reported an ROE of **9.0** | withheld it |
+| A filer with no ingested assets | dropped ROE entirely | computed it |
+
+The third was not drift at all — it was an original bug, a `NULL` where a `false` was
+meant, that had been there since the first commit. It surfaced only because closing the
+first two meant widening parity to compare ROE, which nothing had ever compared.
+
+**The lesson is narrower and more useful than "write tests".** Parity against a second
+implementation is only as strong as the inputs it runs on. A fixture set that cannot
+reach a rule cannot check it, and a green parity run over such a set is not evidence —
+it is the *absence* of evidence, wearing the same colour. The fix was to make the
+fixtures fail first and only then touch the models; `SPIN` and `HIRO` exist to produce
+exactly the numbers in that table.
+
+What guards it now: parity runs against the live `fundamentals.py` in CI and compares ROE
+as well as the dollar figures; `scripts/validate_is_share_split.py` checks the one genuinely
+tricky translation against the Python across 29 ratios, including the near-misses where a
+loose tolerance would reintroduce the bug; and a non-blocking CI note flags a PR that
+touches `fundamentals.py` without touching `quant_dbt/`. That last one deliberately does
+not fail the build — this file is edited often and legitimately, and a check that fires on
+every such PR gets ignored within a week, which is worse than no check at all.
+
+**It is still not proof.** The fixtures now cover nine corporate situations. Real filings
+have more, and `--target local` against an ingested store remains the verification this
+project has not had.
 
 ---
 

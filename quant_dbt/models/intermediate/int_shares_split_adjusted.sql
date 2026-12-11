@@ -1,5 +1,5 @@
 -- Step 6: put share counts on the same basis as prices, and refuse the ones
--- too old to mean anything.
+-- that cannot be put on any basis at all.
 --
 -- Price history is restated after every split, so a 2018 bar is quoted in
 -- today's shares. SEC share counts are not restated — they are whatever was
@@ -8,21 +8,32 @@
 --
 -- Lam Research showed a $3.1B market cap in January 2018 against ~$30B actual:
 -- a 66% earnings yield and a P/E of 1.5, which made it the top-ranked name in
--- every valuation strategy at every historical date. A single-column unit
--- mismatch, presenting as a brilliant stock picker.
+-- every valuation strategy at every historical date.
 --
--- The ratios applied are those dated after the count was FILED and at or
--- before as_of. Both halves matter. A split the filer had not yet seen cannot
--- be baked into the number they reported; a split that has not happened yet as
--- of the evaluation date is not knowable at all, and applying it would be
--- look-ahead wearing a unit-conversion costume.
+-- Three rules, each from a different way of getting it wrong:
+--
+-- 1. Only events dated after the count was FILED and at or before as_of. A
+--    split the filer had not yet seen cannot be baked into the number they
+--    reported; one that has not happened yet as of the evaluation date is not
+--    knowable, and applying it is look-ahead wearing a unit-conversion costume.
+--
+-- 2. Only real splits. The price provider files spin-offs in the split table
+--    too — Corteva's seed separation as 6665:1000 — but no share count
+--    changed, so scaling by it invents shares. See the is_share_split macro.
+--    This model previously applied every ratio, which turned Corteva's 667M
+--    shares into 4.45B: the market cap of the company before the business left.
+--
+-- 3. A spin-off factor below 1 has a reverse split folded into it, and the
+--    ratio alone does not say how many shares that left. Honeywell's 0.9535
+--    was a 1-for-2 reverse split and a spin-off of about half the company.
+--    The count is dropped rather than adjusted, so the market cap is missing
+--    until a post-event filing states the new one — missing being the honest
+--    answer, and wrong by a factor of two not being.
 --
 -- The staleness guard is separate and equally necessary. Exxon stopped filing
 -- the diluted share tag in 2013, so the most recent value on file stayed
 -- frozen for twelve years while the company kept buying back stock. "Most
--- recent" and "current" are not the same claim, and a count old enough to
--- predate the buybacks it is being divided into is not a measurement any more.
--- NULL propagates visibly; a stale number does not.
+-- recent" and "current" are not the same claim.
 
 {% set max_share_age_days = 500 %}
 
@@ -34,21 +45,35 @@ with share_facts as (
 
 ),
 
-with_splits as (
+with_events as (
 
     select
         share_facts.*,
-        date_diff('day', share_facts.filed, {{ as_of_date() }}) as filing_age_days,
+
+        date_diff('day', share_facts.filed, {{ as_of_date() }})
+            as filing_age_days,
+
         coalesce(
             (
                 select product(splits.ratio)
-                from {{ ref('stg_splits') }} as splits
+                from {{ ref('int_split_events') }} as splits
                 where splits.ticker = share_facts.ticker
                   and splits.date   > share_facts.filed
                   and {{ pit_gate('splits.date') }}
+                  and splits.is_share_split
             ),
             1.0
-        ) as split_factor
+        ) as split_factor,
+
+        exists (
+            select 1
+            from {{ ref('int_split_events') }} as splits
+            where splits.ticker = share_facts.ticker
+              and splits.date   > share_facts.filed
+              and {{ pit_gate('splits.date') }}
+              and splits.leaves_unknown_basis
+        ) as unknown_basis
+
     from share_facts
 
 )
@@ -56,7 +81,8 @@ with_splits as (
 select
     *,
     case
-        when filing_age_days <= {{ max_share_age_days }}
-        then val * split_factor
+        when filing_age_days > {{ max_share_age_days }} then null
+        when unknown_basis                             then null
+        else val * split_factor
     end as shares_adjusted
-from with_splits
+from with_events
