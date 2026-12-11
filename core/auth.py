@@ -346,7 +346,21 @@ def install(server, enabled: bool | None = None) -> bool:
         session.clear()
         return redirect('/login' if enabled else '/')
 
-    if not enabled:
+    # DEMO_MODE is the one case where no password is the intended
+    # configuration rather than an unfinished one. A published demo has to
+    # answer strangers, so the local-only fallback below would serve the whole
+    # internet a 403 and nothing else.
+    #
+    # Safe only because DEMO_MODE is not merely a banner: it refuses
+    # ingestion, report email, new AI generation, background jobs and
+    # portfolio writes at their own call sites, so what stays reachable reads
+    # the database and nothing more. If a surface is ever added that spends
+    # money or sends mail, it has to be closed there, not here — this line
+    # trusts that work rather than doing it.
+    #
+    # The password guard below is untouched. Setting QUANT_PASSWORD_HASH with
+    # DEMO_MODE on still demands a login, so a private demo stays private.
+    if not enabled and not config.DEMO_MODE:
         @server.before_request
         def _local_only():
             # No password: answer this computer's own browser and nothing

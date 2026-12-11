@@ -13,6 +13,18 @@ from core import auth as AUTH
 PASSWORD = 'correct horse battery'
 
 
+@pytest.fixture(autouse=True)
+def _demo_mode_off(monkeypatch):
+    """Pin DEMO_MODE off for this module.
+
+    DEMO_MODE deliberately lifts the no-password local-only gate, so a
+    developer with it exported would see the refusal tests below fail for a
+    reason that has nothing to do with what they check. The demo tests at the
+    bottom turn it on for themselves.
+    """
+    monkeypatch.setattr(config, 'DEMO_MODE', False)
+
+
 @pytest.fixture
 def secured(monkeypatch):
     monkeypatch.setattr(config, 'QUANT_USER', 'xl')
@@ -269,3 +281,53 @@ def test_short_passwords_are_refused(tmp_path, monkeypatch):
     monkeypatch.setattr('sys.stdin', __import__('io').StringIO('short\n'))
     assert cli.main(['set-password', '--stdin']) == 1
     assert not (tmp_path / '.env').exists()
+
+
+# ── the published demo ───────────────────────────────────────────
+
+def test_demo_mode_answers_strangers(monkeypatch):
+    """A published demo has to serve people who are not at this keyboard.
+
+    Without a password the terminal refuses everything but its own machine,
+    which is right when the password is simply not set yet and wrong for a
+    demo, where open and read-only is the intended configuration. Deploying
+    with that gate in place served the whole internet a 403 and nothing else.
+    """
+    monkeypatch.setattr(config, 'QUANT_SECRET_KEY', 'test-key')
+    monkeypatch.setattr(config, 'QUANT_BEHIND_PROXY', False)
+    monkeypatch.setattr(config, 'DEMO_MODE', True)
+    c = _open_app()
+
+    via_tunnel = {'X-Forwarded-For': '100.101.102.103',
+                  'X-Forwarded-Proto': 'https'}
+    assert c.get('/', headers=via_tunnel).status_code == 200
+    assert c.post('/_dash-update-component', json={},
+                  headers=via_tunnel).status_code == 200
+    for host in ('demo.example.com', 'quant-demo.hf.space'):
+        assert c.get('/', headers={'Host': host}).status_code == 200, host
+    assert c.get('/', environ_base={'REMOTE_ADDR': '203.0.113.9'}).status_code == 200
+
+
+def test_demo_mode_does_not_override_a_password(monkeypatch):
+    """A password still means a password.
+
+    DEMO_MODE lifts the no-password fallback, not the login wall — otherwise
+    turning it on would quietly unlock a terminal someone had deliberately
+    secured.
+    """
+    monkeypatch.setattr(config, 'DEMO_MODE', True)
+    monkeypatch.setattr(config, 'QUANT_USER', 'xl')
+    monkeypatch.setattr(config, 'QUANT_PASSWORD_HASH', AUTH.hash_password(PASSWORD))
+    monkeypatch.setattr(config, 'QUANT_SECRET_KEY', 'test-key')
+    monkeypatch.setattr(config, 'QUANT_BEHIND_PROXY', False)
+    AUTH._failures.clear()
+
+    app = Flask(__name__)
+
+    @app.route('/')
+    def home():
+        return 'portfolio'
+
+    assert AUTH.install(app) is True
+    c = app.test_client()
+    assert c.get('/').status_code in (302, 401)
